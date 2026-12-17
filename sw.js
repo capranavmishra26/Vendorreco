@@ -1,6 +1,6 @@
 /* Offline support: app files are cached on install; when the local server is running,
    fresh copies are fetched (network first) so updates show up on the next launch. */
-const CACHE = 'vendor-reco-v3';
+const CACHE = 'vendor-reco-v4';
 const FILES = ['./', 'index.html', 'app.js', 'engine.js', 'manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-512.png',
   'lib/xlsx.full.min.js', 'lib/pdf.min.js', 'lib/pdf.worker.min.js', 'lib/exceljs.min.js'];
 
@@ -15,7 +15,8 @@ self.addEventListener('fetch', e => {
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
   if (url.origin === location.origin) {
-    e.respondWith(fetch(req).then(res => {
+    // 'no-cache' revalidates with the server, so a new upload shows on the next load instead of after the 10-minute HTTP cache
+    e.respondWith(fetch(new Request(req, { cache: 'no-cache' })).then(res => {
       if (res.ok) { const copy = res.clone(); caches.open(CACHE).then(c => c.put(req, copy)); }
       return res;
     }).catch(() => caches.match(req, { ignoreSearch: true }).then(r => r || caches.match('index.html'))));
