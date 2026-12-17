@@ -3,7 +3,24 @@
 Chrome app that reconciles a vendor's ledger statement with the SAP vendor ledger (FBL1N) and produces the
 Add / Less reconciliation statement plus an Excel file in the usual layout.
 
-## Start and install
+## Open online
+
+**https://capranavmishra26.github.io/Vendorreco/** (opens the app). In Chrome, click **Install app** at the
+top right of the page to add it to the Start menu; it then also works offline. Files you drop in are
+read inside Chrome and are never uploaded.
+
+## Chrome app (load from a folder)
+
+The folder **Vendor Reco Chrome App** is a ready-to-load Chrome app. It needs no Python and no internet.
+
+1. Open `chrome://extensions` in Chrome and switch on **Developer mode** (top right).
+2. Click **Load unpacked** and choose the folder `Vendor Reco Chrome App`.
+3. Pin **Vendor Reco** from the puzzle-piece menu. Clicking its icon opens the app in a tab.
+
+After changing anything in `app/`, run `python build_chrome_app.py`, then click the reload arrow on
+the Vendor Reco card in `chrome://extensions`.
+
+## Alternative: installable web app
 
 1. Double-click **Start Vendor Reco.bat**. It opens the app at http://localhost:8765 in Chrome.
 2. In Chrome click **Install app** (top right of the page), or use the install icon in the address bar
