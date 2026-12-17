@@ -1,0 +1,200 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Vendor Reco</title>
+<meta name="description" content="Reconcile a vendor's ledger statement (PDF or Excel) with the SAP vendor ledger and download the reconciliation in Excel.">
+<meta name="theme-color" content="#0b1433">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon-192.png">
+<link rel="apple-touch-icon" href="icons/icon-192.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Red+Hat+Display:wght@500;700;800&family=Red+Hat+Text:wght@400;500;700&display=swap">
+<style>
+:root{color-scheme:dark;--bg:#0b1433;--panel:#121d45;--panel2:#18255a;--line:#2a3a7a;--ink:#eef1ff;--mute:#a9b3dd;--blue:#3b4fd8;--teal:#4fc1c6;--sun:#f7e463;--red:#e8452c;
+  --head:'Red Hat Display',system-ui,sans-serif;--body:'Red Hat Text',system-ui,sans-serif}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 var(--body);overflow-x:clip}
+button,input,select,textarea{font:inherit;color:inherit}
+h1,h2,h3{font-family:var(--head);margin:0;line-height:1.05}
+.scroll{overflow-x:auto}
+.bar{display:flex;align-items:center;gap:14px;padding:14px max(16px,calc((100% - 1240px)/2));background:#08102a;border-bottom:1px solid var(--line);position:sticky;top:0;z-index:5}
+.bar h1{font-size:22px;font-weight:800;letter-spacing:.2px}
+.bar p{margin:0;color:var(--mute);font-size:14px}
+.bar .grow{flex:1}
+.logo{width:34px;height:34px;flex:none}
+.btn{border:0;border-radius:10px;padding:10px 18px;min-height:44px;background:var(--panel2);cursor:pointer;font-weight:700;border:1px solid var(--line)}
+.btn:hover{border-color:var(--teal)}
+.btn.primary{background:var(--blue);border-color:var(--blue)}
+.btn.primary:hover{background:#4a5ef0}
+.btn.small{min-height:36px;padding:6px 12px;font-size:14px}
+.btn:disabled{opacity:.45;cursor:default}
+:focus-visible{outline:3px solid var(--sun);outline-offset:2px}
+main{max-width:1240px;margin:0 auto;padding:22px 16px 60px}
+.steps{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,330px),1fr));gap:16px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:18px}
+.card h2{font-size:19px;font-weight:700;display:flex;gap:10px;align-items:center;margin-bottom:12px}
+.num{display:inline-grid;place-items:center;width:28px;height:28px;border-radius:50%;background:var(--blue);font-size:15px;flex:none}
+.drop{display:block;border:2px dashed var(--line);border-radius:12px;padding:18px 14px;text-align:center;color:var(--mute);cursor:pointer;transition:border-color .15s,background .15s}
+.drop:hover,.drop.over{border-color:var(--teal);background:#0f1a40;color:var(--ink)}
+.drop b{color:var(--ink)}
+.drop input{display:none}
+.files{list-style:none;margin:12px 0 0;padding:0;display:grid;gap:8px}
+.files li{background:var(--panel2);border-radius:10px;padding:8px 10px;display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 8px;align-items:center;font-size:14px}
+.files .nm{font-weight:700;overflow-wrap:anywhere}
+.files .meta{grid-column:1/-1;color:var(--mute);font-size:13px;display:flex;flex-wrap:wrap;gap:6px 12px;align-items:center}
+.files select{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:2px 6px;font-size:13px}
+.x{background:none;border:0;color:var(--mute);cursor:pointer;font-size:20px;line-height:1;width:32px;height:32px;border-radius:8px}
+.x:hover{color:var(--red);background:#0b1433}
+.ok{color:var(--teal);font-weight:700}.bad{color:var(--red);font-weight:700}.warn{color:var(--sun)}
+.form{display:grid;gap:10px}
+.form label{display:grid;gap:4px;font-size:14px;color:var(--mute)}
+.form input{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:9px 10px;font-size:16px;color:var(--ink)}
+.row2{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.link{background:none;border:0;color:var(--teal);cursor:pointer;padding:6px 0;text-decoration:underline;font-size:14px}
+#out{margin-top:26px}
+.head{display:flex;flex-wrap:wrap;gap:12px 20px;align-items:end;justify-content:space-between;margin-bottom:16px}
+.head h2{font-size:clamp(26px,3.4vw,40px);font-weight:800;max-width:24ch}
+.head p{margin:6px 0 0;color:var(--mute)}
+.figs{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,210px),1fr));gap:12px;margin-bottom:18px}
+.fig{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:14px 16px}
+.fig span{display:block;color:var(--mute);font-size:14px}
+.fig b{display:block;font-family:var(--head);font-size:26px;font-weight:800;margin-top:2px;overflow-wrap:anywhere}
+.fig small{color:var(--mute);font-size:13px}
+.fig.hl{border-color:var(--teal)}
+.tabs{display:flex;gap:6px;flex-wrap:wrap;border-bottom:1px solid var(--line);margin-bottom:14px;align-items:end}
+.tabs button{background:none;border:0;border-bottom:3px solid transparent;padding:10px 14px;min-height:44px;cursor:pointer;color:var(--mute);font-weight:700}
+.tabs button[aria-selected=true]{color:var(--ink);border-color:var(--sun)}
+.tabs .grow{flex:1}
+.pane[hidden]{display:none}
+table{width:100%;border-collapse:collapse;font-size:14px}
+th,td{padding:7px 8px;border-bottom:1px solid #1f2c66;text-align:left;vertical-align:top}
+th{color:var(--mute);font-weight:500;font-size:13px;position:sticky;top:0;background:var(--bg)}
+td.n,th.n{text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums}
+tr.sec td{font-weight:700;color:var(--sun);padding-top:14px;border-bottom:0}
+tr.sec.less td{color:#ff8a73}
+tr.tot td{font-weight:700;border-top:2px solid var(--line)}
+tr.big td{font-family:var(--head);font-size:17px;font-weight:800;background:var(--panel)}
+.stmt{max-width:980px}
+.tag{display:inline-block;border-radius:6px;padding:1px 7px;font-size:12px;font-weight:700;white-space:nowrap}
+.t-ok{background:#123d45;color:var(--teal)}.t-open{background:#4a1d1a;color:#ff9b87}.t-tds{background:#3f3a12;color:var(--sun)}.t-mid{background:#26306b;color:#c3cbff}
+.rem{min-width:14ch;outline:0;border-radius:4px;padding:1px 3px}
+.rem:focus{background:var(--panel2);box-shadow:0 0 0 2px var(--teal)}
+.rem.edited{color:var(--sun)}
+.filters{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:10px;font-size:14px;color:var(--mute)}
+.filters input[type=search]{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:8px 10px;min-width:220px;font-size:16px}
+.vl input,.vl select{background:transparent;border:1px solid transparent;border-radius:5px;padding:3px 5px;width:100%;font-size:14px}
+.vl input:hover,.vl input:focus,.vl select:hover{border-color:var(--line);background:var(--bg)}
+.vl input.n{text-align:right}
+.vl .w-d{width:9.5em}.vl .w-n{width:9em}
+.notice{background:#2b2410;border:1px solid #6b5b13;color:#ffe98a;border-radius:10px;padding:10px 14px;margin:10px 0;font-size:14px}
+.notice.err{background:#3a1410;border-color:#7d2a1e;color:#ffb3a5}
+.dirty{animation:pulse 1.4s ease-in-out infinite}
+@keyframes pulse{50%{box-shadow:0 0 0 6px #3b4fd855}}
+@media (prefers-reduced-motion:reduce){.dirty{animation:none}*{transition:none!important}}
+dialog{background:var(--panel);color:var(--ink);border:1px solid var(--line);border-radius:16px;max-width:min(760px,94vw);width:100%;padding:20px}
+dialog::backdrop{background:#000a}
+dialog textarea{width:100%;min-height:220px;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:10px;font:14px/1.4 ui-monospace,Consolas,monospace}
+dialog .acts{display:flex;gap:10px;justify-content:flex-end;margin-top:12px;flex-wrap:wrap}
+.help{color:var(--mute);font-size:14px;margin:6px 0 0}
+.busy{color:var(--sun);font-size:14px;margin-top:8px;min-height:1.4em}
+.empty{margin-top:22px;color:var(--mute);border:1px solid var(--line);border-radius:16px;padding:22px;display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr))}
+.empty h3{color:var(--ink);font-size:17px;margin-bottom:4px}
+.empty p{margin:0;font-size:14px}
+@media(max-width:600px){.bar p{display:none}.row2{grid-template-columns:1fr}table{font-size:13px}.stack thead{display:none}.stack tr{display:grid;padding-block:10px}.stack td{display:flow-root;border:0;padding:3px 0;padding-inline-start:8em;text-align:start}.stack td::before{content:attr(data-l);float:inline-start;width:7.5em;margin-inline-start:-8em;white-space:normal;color:var(--mute)}.stack td:empty{display:none}}
+</style>
+<script>new MutationObserver(()=>{for(const c of document.querySelectorAll('.stack td:not([data-l])')){let i=0,p=c;while(p=p.previousElementSibling)i+=p.colSpan;c.dataset.l=c.closest('table').tHead?.rows[0]?.cells[i]?.textContent||''}}).observe(document,{childList:true,subtree:true})</script>
+</head>
+<body>
+<header class="bar">
+  <svg class="logo" viewBox="0 0 64 64" aria-hidden="true"><rect width="64" height="64" rx="14" fill="#3b4fd8"/><path d="M14 20h22M14 30h16M14 40h22" stroke="#eef1ff" stroke-width="5" stroke-linecap="round"/><path d="M38 36l6 7 11-15" fill="none" stroke="#f7e463" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+  <div><h1>Vendor Reco</h1><p>SAP vendor ledger vs vendor's statement</p></div>
+  <div class="grow"></div>
+  <button class="btn small" id="newBtn" type="button">New reco</button>
+  <button class="btn small primary" id="installBtn" type="button" hidden>Install app</button>
+</header>
+
+<main>
+  <section class="steps" aria-label="Inputs">
+    <div class="card">
+      <h2><span class="num">1</span>Our books (SAP)</h2>
+      <label class="drop" id="sapDrop">
+        <input type="file" id="sapFile" accept=".xlsx,.xls,.xlsm,.csv" multiple>
+        <b>Drop the SAP vendor line items</b><br>FBL1N export, .xlsx / .xls / .csv
+      </label>
+      <ul class="files" id="sapList"></ul>
+      <p class="help">Add the customer account too when the party is also a customer: transfers between the two accounts cancel out.</p>
+    </div>
+    <div class="card">
+      <h2><span class="num">2</span>Vendor's statement</h2>
+      <label class="drop" id="venDrop">
+        <input type="file" id="venFile" accept=".pdf,.xlsx,.xls,.xlsm,.csv" multiple>
+        <b>Drop the vendor's ledger</b><br>PDF (Tally, Busy etc.) or Excel. Several plants? Add all.
+      </label>
+      <ul class="files" id="venList"></ul>
+      <button class="link" id="manualBtn" type="button">Scanned PDF? Enter or paste the vendor's lines by hand</button>
+    </div>
+    <div class="card">
+      <h2><span class="num">3</span>Reconcile</h2>
+      <div class="form">
+        <label>Vendor name<input id="vName" autocomplete="off" placeholder="Taken from the statement"></label>
+        <label>Our company<input id="cName" autocomplete="organization"></label>
+        <div class="row2">
+          <label>As on (optional)<input id="asOn" type="date"></label>
+          <label>Rounding up to ₹<input id="tol" type="number" min="0" step="0.5" inputmode="decimal"></label>
+        </div>
+        <label>Match payments within (days)<input id="win" type="number" min="1" step="1" inputmode="numeric"></label>
+        <button class="btn primary" id="runBtn" type="button" disabled>Reconcile</button>
+        <div class="busy" id="busy" role="status" aria-live="polite"></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="empty" id="empty">
+    <div><h3>How it matches</h3><p>Invoice and note numbers first, then amounts (exact, rounding, or net of TDS) on the nearest date, then split and combined payments, then the vendor's TDS journals.</p></div>
+    <div><h3>What you get</h3><p>The Add / Less statement from the vendor's balance to ours, every SAP line with "As per Vendor", "Diff." and a remark, and an Excel file in the same layout.</p></div>
+    <div><h3>Stays on this computer</h3><p>Files are read inside Chrome. Nothing is uploaded anywhere.</p></div>
+  </section>
+
+  <section id="out" hidden>
+    <div class="head">
+      <div><h2 id="headline"></h2><p id="subline"></p></div>
+      <button class="btn primary" id="xlsBtn" type="button">Download Excel</button>
+    </div>
+    <div id="notices"></div>
+    <div class="figs" id="figs"></div>
+    <div class="tabs" role="tablist">
+      <button role="tab" aria-selected="true" data-tab="stmt" id="tab-stmt">Statement</button>
+      <button role="tab" aria-selected="false" data-tab="ours" id="tab-ours">Our books</button>
+      <button role="tab" aria-selected="false" data-tab="ven" id="tab-ven">Vendor lines</button>
+      <button role="tab" aria-selected="false" data-tab="chk" id="tab-chk">Checks</button>
+    </div>
+    <div class="pane" id="pane-stmt"><div class="scroll stmt"><table class="stack" id="stmtTbl"></table></div></div>
+    <div class="pane" id="pane-ours" hidden>
+      <div class="filters"><input type="search" id="qOurs" placeholder="Search document, reference, text"><label><input type="checkbox" id="openOurs"> Open items only</label><span>Click a remark to edit it.</span></div>
+      <div class="scroll"><table id="oursTbl"></table></div>
+    </div>
+    <div class="pane" id="pane-ven" hidden>
+      <div class="filters"><input type="search" id="qVen" placeholder="Search voucher, particulars"><label><input type="checkbox" id="openVen"> Open items only</label>
+        <button class="btn small" id="addLine" type="button">Add line</button><button class="btn small" id="pasteBtn" type="button">Paste from Excel</button><span>Fix a mis-read line here, then reconcile again.</span></div>
+      <div class="scroll"><table class="vl" id="venTbl"></table></div>
+    </div>
+    <div class="pane" id="pane-chk" hidden><div id="checks"></div></div>
+  </section>
+</main>
+
+<dialog id="pasteDlg">
+  <h3>Paste vendor lines</h3>
+  <p class="help">Copy rows from Excel with columns in this order: Date, Particulars, Vch No, Debit, Credit (Vch Type optional as 6th). Debit = their invoice to us, Credit = our payment / their credit note.</p>
+  <textarea id="pasteTxt" placeholder="05-06-2026	Sales	26-27/UP/072	3097500	"></textarea>
+  <div class="acts"><button class="btn" type="button" id="pasteCancel">Cancel</button><button class="btn primary" type="button" id="pasteOk">Add lines</button></div>
+</dialog>
+
+<script src="lib/xlsx.full.min.js"></script>
+<script src="lib/pdf.min.js"></script>
+<script src="lib/exceljs.min.js"></script>
+<script src="engine.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

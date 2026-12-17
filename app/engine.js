@@ -1,0 +1,742 @@
+/* Vendor Reco engine: parsing + matching. Pure JS, no dependencies.
+   Sign conventions
+   - SAP (our books, FBL1N): A = Amount in Local Currency. Credit (invoice) < 0, debit (payment) > 0.
+   - Vendor ledger (their books, our account): V = Debit - Credit. Their invoice > 0, our payment < 0.
+   - A matched pair has residual r = A + V (0 when it agrees; = TDS when we deducted TDS).
+   - Reconciling item effect e = -(unmatched A | unmatched V | pair residual).
+     Balance per vendor (sum V) + sum e = balance per our books in vendor terms (-sum A).
+     e > 0 is shown under "Add", e < 0 under "Less". */
+(function (root) {
+  'use strict';
+
+  /* ---------- dates ---------- */
+  const MON = { jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5, jul: 6, aug: 7, sep: 8, sept: 8, oct: 9, nov: 10, dec: 11 };
+  const pad = n => (n < 10 ? '0' : '') + n;
+  const dayNum = (y, m, d) => Math.round(Date.UTC(y, m, d) / 864e5);
+  function dayParts(n) { const d = new Date(n * 864e5); return { y: d.getUTCFullYear(), m: d.getUTCMonth(), d: d.getUTCDate() }; }
+  function fmtDay(n) { if (n == null) return ''; const t = dayParts(n); return pad(t.d) + '.' + pad(t.m + 1) + '.' + t.y; }
+  function okYmd(y, m, d) { return y > 1990 && y < 2100 && m >= 0 && m < 12 && d >= 1 && d <= 31; }
+  function fullYear(y) { y = +y; return y < 100 ? y + 2000 : y; }
+
+  function parseDate(v) {
+    if (v == null || v === '') return null;
+    if (v instanceof Date) {
+      if (isNaN(v)) return null;
+      const t = new Date(v.getTime() + 6 * 3600e3); // absorb spreadsheet timezone drift
+      return dayNum(t.getFullYear(), t.getMonth(), t.getDate());
+    }
+    if (typeof v === 'number') return v > 20000 && v < 80000 ? Math.floor(v) - 25569 : null;
+    const s = String(v).trim();
+    let m;
+    if ((m = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/))) { const y = +m[1], mo = +m[2] - 1, d = +m[3]; return okYmd(y, mo, d) ? dayNum(y, mo, d) : null; }
+    if ((m = s.match(/^(\d{1,2})[-\/. ]([A-Za-z]{3,9})[-\/. ,']*(\d{2,4})$/))) {
+      const mo = MON[m[2].slice(0, 4).toLowerCase()] ?? MON[m[2].slice(0, 3).toLowerCase()];
+      const y = fullYear(m[3]), d = +m[1];
+      return mo != null && okYmd(y, mo, d) ? dayNum(y, mo, d) : null;
+    }
+    if ((m = s.match(/^(\d{1,2})[-\/.](\d{1,2})[-\/.](\d{2,4})$/))) { const y = fullYear(m[3]), mo = +m[2] - 1, d = +m[1]; return okYmd(y, mo, d) ? dayNum(y, mo, d) : null; }
+    if ((m = s.match(/^([A-Za-z]{3,9})\.?\s+(\d{1,2}),?\s+(\d{4})$/))) {
+      const mo = MON[m[1].slice(0, 3).toLowerCase()], y = +m[3], d = +m[2];
+      return mo != null && okYmd(y, mo, d) ? dayNum(y, mo, d) : null;
+    }
+    return null;
+  }
+
+  /* ---------- amounts ---------- */
+  const AMT_RE = /^\(?-?(?:\d{1,3}(?:,\d{2,3})+|\d+)\.\d{1,2}\)?(?:\s*(?:Dr|Cr)\.?)?$|^\(?-?\d{1,3}(?:,\d{2,3})+\)?(?:\s*(?:Dr|Cr)\.?)?$/i;
+  function parseAmount(v) {
+    if (v == null || v === '') return null;
+    if (typeof v === 'number') return isFinite(v) ? v : null;
+    let s = String(v).trim().replace(/[₹\s]|Rs\.?|INR/gi, '');
+    let neg = false;
+    if (/^\(.*\)$/.test(s)) { neg = true; s = s.slice(1, -1); }
+    s = s.replace(/(Dr|Cr)\.?$/i, '');
+    if (s.startsWith('-') || s.startsWith('−')) { neg = !neg; s = s.slice(1); }
+    s = s.replace(/,/g, '');
+    if (!/^\d+(\.\d+)?$/.test(s)) return null;
+    const n = parseFloat(s);
+    return neg ? -n : n;
+  }
+  const drcr = s => { const m = String(s || '').match(/\b(Dr|Cr)\.?\s*$/i); return m ? m[1].toLowerCase() : null; };
+  const r2 = n => Math.round(n * 100) / 100;
+
+  /* ---------- reference keys ---------- */
+  function refKey(s) {
+    if (s == null) return '';
+    const groups = String(s).toUpperCase().match(/[A-Z0-9]+/g);
+    if (!groups) return '';
+    const k = groups.map(g => (/^\d+$/.test(g) ? String(+g) : g)).join('|');
+    return /\d/.test(k) && k.replace(/\|/g, '').length >= 3 ? k : '';
+  }
+
+  /* ---------- SAP vendor line items (FBL1N export) ---------- */
+  const SAP_COLS = [
+    ['account', /^account$|^vendor$|^supplier$/],
+    ['docNo', /document ?(number|no)|^doc\.? ?no/],
+    ['docType', /document ?type|^doc\.? ?type|^type$/],
+    ['docDate', /document ?date|^doc\.? ?date/],
+    ['postDate', /posting ?date|^pstng/],
+    ['sgl', /special ?g\/?l/],
+    ['amt', /amount in (local|lc)|amt in (local|lc)|^amount$/],
+    ['wht', /withholding|^wht|tds amount/],
+    ['clearing', /clearing ?doc/],
+    ['text', /^text$|^item text/],
+    ['ref', /^reference$|^ref\.?$|reference ?key/],
+    ['assign', /^assignment/]
+  ];
+  const PAY_TYPES = new Set(['KZ', 'ZP', 'ZV', 'AZ', 'ZA', 'KP', 'ZB']);
+  const PAY_HINT = /payment|paid|advance|neft|rtgs|imps|cheque|chq|\bupi\b|bank|wallet|recharge|vendor below/i;
+
+  function findSapHeader(rows) {
+    for (let i = 0; i < Math.min(rows.length, 40); i++) {
+      const cells = (rows[i] || []).map(c => String(c ?? '').trim().toLowerCase());
+      if (cells.some(c => /amount in (local|lc)|^amount$/.test(c)) && cells.some(c => /document/.test(c) || /posting/.test(c))) return i;
+    }
+    return -1;
+  }
+
+  function parseSapRows(rows, fileName) {
+    const out = { file: fileName || '', entries: [], warnings: [], account: '' };
+    const h = findSapHeader(rows);
+    if (h < 0) { out.warnings.push('No SAP header row found (needs "Amount in Local Currency" and "Document Number" columns).'); return out; }
+    const col = {};
+    (rows[h] || []).forEach((c, j) => {
+      const t = String(c ?? '').trim().toLowerCase();
+      for (const [k, re] of SAP_COLS) if (col[k] == null && re.test(t)) { col[k] = j; break; }
+    });
+    if (col.amt == null) { out.warnings.push('Amount column not found.'); return out; }
+    const g = (r, k) => (col[k] == null ? null : r[col[k]]);
+    let n = 0;
+    for (let i = h + 1; i < rows.length; i++) {
+      const r = rows[i] || [];
+      const amt = parseAmount(g(r, 'amt'));
+      if (amt == null) continue;
+      const docNo = String(g(r, 'docNo') ?? '').trim();
+      const docType = String(g(r, 'docType') ?? '').trim().toUpperCase();
+      const ref = String(g(r, 'ref') ?? '').trim();
+      const text = String(g(r, 'text') ?? '').trim();
+      const docDate = parseDate(g(r, 'docDate')), postDate = parseDate(g(r, 'postDate'));
+      const isOpening = /opening/i.test(docNo + ' ' + ref + ' ' + text + ' ' + String(g(r, 'clearing') ?? '') + ' ' + String(g(r, 'docDate') ?? ''));
+      if (!isOpening && !docNo && !docType && !ref && !text && docDate == null && postDate == null) continue; // total row
+      if (!isOpening && !docNo && Math.abs(amt) < 0.005) continue; // helper rows with nil amount
+      const acct = String(g(r, 'account') ?? '').trim();
+      if (acct && !out.account) out.account = acct;
+      const wht = Math.abs(parseAmount(g(r, 'wht')) || 0);
+      const sgl = String(g(r, 'sgl') ?? '').trim().toUpperCase();
+      const e = {
+        id: 'S' + (++n), src: 'sap', row: i + 1, account: acct, docNo, docType, docDate, postDate, sgl,
+        amt: r2(amt), wht: r2(wht), clearing: String(g(r, 'clearing') ?? '').trim(), text, ref, assign: String(g(r, 'assign') ?? '').trim()
+      };
+      e.date = e.docDate ?? e.postDate;
+      if (isOpening) e.kind = 'opening';
+      else {
+        const pay = PAY_TYPES.has(docType) || (sgl && /^[AFM]$/.test(sgl)) || (/^(SA|AB|ZJ|ZG|KA)$/.test(docType) && PAY_HINT.test(text + ' ' + ref));
+        const jv = /^(SA|AB|ZJ|ZG|KA|ZT)$/.test(docType) && !pay;
+        if (amt < 0) e.kind = pay ? 'payrev' : jv ? 'jvcr' : 'invoice';
+        else e.kind = pay ? 'payment' : jv ? 'jvdr' : 'dn';
+      }
+      out.entries.push(e);
+    }
+    if (!out.entries.length) out.warnings.push('No line items read below the header row.');
+    return out;
+  }
+
+  /* ---------- vendor ledger: classification ---------- */
+  function classifyVendor(l) {
+    const t = (l.part + ' ' + l.vtype + ' ' + l.vch).toLowerCase();
+    const vt = (l.vtype || '').toLowerCase();
+    if (l.kind === 'opening') return 'opening';
+    if (/\btds\b|tax deducted|194[a-z]?\b|withholding/.test(t)) return 'tds';
+    // the voucher type, when present, is the most reliable signal
+    if (/credit ?note|cr\.? ?note|\bslrt\b|return/.test(vt)) return l.v > 0 ? 'dn' : 'cn';
+    if (/debit ?note|dr\.? ?note/.test(vt)) return l.v > 0 ? 'dn' : 'cn';
+    if (/^purchase/.test(vt) && l.v < 0) return 'ourSale';
+    if (/^(sale|sales|tax invoice|invoice|gst invoice|bill|purchase|mannual sales|manual sales)\b/.test(vt)) return l.v > 0 ? 'invoice' : 'cn';
+    if (/receipt|\brcpt\b|payment|\bpymt\b|bank|contra/.test(vt)) return l.v < 0 ? 'payment' : 'refund';
+    if (/credit ?note|cr\.? ?note|c\/note|\bslrt\b|sales return|rate diff|\bcn\b|\/cn\//.test(t)) return l.v > 0 ? 'dn' : 'cn';
+    if (/debit ?note|dr\.? ?note|\bdn\b/.test(t)) return l.v > 0 ? 'dn' : 'cn';
+    if (/receipt|\brcpt\b|bank|neft|rtgs|imps|cheque|\bchq\b|\bupi\b|payment|branch|\bcash\b/.test(t)) return l.v < 0 ? 'payment' : 'refund';
+    return l.v > 0 ? 'invoice' : 'cn';
+  }
+
+  function finishVendor(res) {
+    let n = 0;
+    for (const l of res.lines) {
+      l.v = r2((l.dr || 0) - (l.cr || 0));
+      l.id = 'V' + (++n);
+      l.src = 'ven';
+      l.file = res.file;
+      l.kind = l.kindSet || classifyVendor(l);
+    }
+    const computed = r2(res.lines.reduce((s, l) => s + l.v, 0));
+    res.computedClosing = computed;
+    if (res.statedClosing != null) res.check = Math.abs(computed - res.statedClosing) < 1 ? 'ok' : 'diff';
+    else res.check = 'none';
+    return res;
+  }
+
+  /* ---------- vendor ledger: PDF (positioned text) ---------- */
+  // pages: [{ items: [{ s, x, y, w }] }], y measured from top of page
+  function groupRows(items) {
+    const its = items.filter(i => i.s && i.s.trim()).map(i => ({ s: i.s.trim(), x: i.x, y: i.y, x1: i.x + i.w }));
+    its.sort((a, b) => a.y - b.y || a.x - b.x);
+    const rows = [];
+    let cur = [], ly = -1e9;
+    for (const it of its) {
+      if (cur.length && Math.abs(it.y - ly) > 3) { rows.push(cur); cur = []; }
+      cur.push(it); ly = cur.length === 1 ? it.y : ly;
+    }
+    if (cur.length) rows.push(cur);
+    return rows.map(r => r.sort((a, b) => a.x - b.x));
+  }
+
+  function mergePhrases(row) {
+    const out = [];
+    for (const t of row) {
+      const p = out[out.length - 1];
+      if (p && t.x - p.x1 < 7) { p.s += ' ' + t.s; p.x1 = t.x1; } else out.push({ ...t });
+    }
+    return out;
+  }
+
+  function headerCols(row) {
+    const toks = mergePhrases(row);
+    const has = re => toks.some(t => re.test(t.s));
+    if (!(has(/^debit/i) && has(/^credit/i))) return null;
+    const cols = [];
+    for (const t of toks) {
+      const s = t.s.toLowerCase();
+      let k = null;
+      if (/^date/.test(s)) k = 'date';
+      else if (/^debit/.test(s)) k = 'debit';
+      else if (/^credit/.test(s)) k = 'credit';
+      else if (/balance/.test(s)) k = 'balance';
+      else if (/vch\.? ?type|voucher ?type|^type$|^vch type/.test(s)) k = 'vtype';
+      else if (/vch|voucher|bill|ref|inv/.test(s)) k = 'vch';
+      else if (/particular|account|narration|description|details/.test(s)) k = 'part';
+      else continue;
+      cols.push({ k, x: t.x, x1: t.x1, cx: (t.x + t.x1) / 2 });
+    }
+    if (!cols.some(c => c.k === 'part')) {
+      const d = cols.find(c => c.k === 'date');
+      if (d) cols.push({ k: 'part', x: d.x1 + 20, x1: d.x1 + 60, cx: d.x1 + 40 });
+    }
+    cols.sort((a, b) => a.cx - b.cx);
+    return cols;
+  }
+
+  function textCol(cols, cx) {
+    for (let i = 0; i < cols.length; i++) {
+      const lo = i ? (cols[i - 1].cx + cols[i].cx) / 2 : -1e9;
+      const hi = i < cols.length - 1 ? (cols[i].cx + cols[i + 1].cx) / 2 : 1e9;
+      if (cx >= lo && cx < hi) return cols[i].k;
+    }
+    return 'part';
+  }
+
+  function numCol(cols, t) {
+    let best = null, bd = 1e9;
+    for (const c of cols) if (c.k === 'debit' || c.k === 'credit' || c.k === 'balance') {
+      const d = Math.abs(t.x1 - c.x1);
+      if (d < bd) { bd = d; best = c.k; }
+    }
+    return best;
+  }
+
+  const SKIP_ROW = /brought forward|carried (over|forward)|continued|^page \d|^total\b|grand total/i;
+  const LEAD = /^(to|by|dr|cr)\.?\s+/i;
+
+  function parseVendorPdf(pages, fileName) {
+    const res = { file: fileName || '', lines: [], warnings: [], statedClosing: null, title: '', period: '' };
+    let cols = null, last = null, lastDate = null, headerSeen = false, openingFromText = null;
+    pages.forEach((pg, pi) => {
+      const rows = groupRows(pg.items || []);
+      // a page without its own header row continues the previous page's table
+      let inTable = pi > 0 && !!cols && !rows.some(r => headerCols(r));
+      for (const row of rows) {
+        const hc = headerCols(row);
+        if (hc) { cols = hc; inTable = true; headerSeen = true; continue; }
+        const rowText = row.map(t => t.s).join(' ');
+        if (!inTable) {
+          let m;
+          if (!res.period && (m = rowText.match(/(\d{1,2}[-\/.][A-Za-z0-9]{1,9}[-\/.]\d{2,4})\s+to\s+(\d{1,2}[-\/.][A-Za-z0-9]{1,9}[-\/.]\d{2,4})/i))) res.period = m[1] + ' to ' + m[2];
+          if ((m = rowText.match(/opening bal[a-z.]*\s*[=:]?\s*(?:rs\.?)?\s*([\d,]+\.\d{2})\s*(dr|cr)?/i))) {
+            const a = parseAmount(m[1]);
+            openingFromText = (m[2] || 'dr').toLowerCase() === 'cr' ? -a : a;
+          }
+          if (pi === 0 && !res.title && rowText.length > 3 && !/^\[?\d|plot|road|gst|cin|pan|tan|tin|e-?mail|phone|ph\.|area|distt|pin/i.test(rowText)) res.title = rowText.slice(0, 80);
+          continue;
+        }
+        // closing line in free text (e.g. "Closing Bal. = Rs. 36,52,230.00 Dr")
+        let m = rowText.match(/closing bal[a-z.]*\s*[=:]?\s*(?:rs\.?)?\s*([\d,]+\.\d{2})\s*(dr|cr)\b/i);
+        if (m) { const a = parseAmount(m[1]); res.statedClosing = m[2].toLowerCase() === 'cr' ? -a : a; continue; }
+        const cell = { date: [], part: [], vtype: [], vch: [] };
+        let dr = null, cr = null, bal = null;
+        for (const t of row) {
+          if (AMT_RE.test(t.s)) {
+            const k = numCol(cols, t);
+            const a = Math.abs(parseAmount(t.s));
+            if (k === 'debit') dr = (dr || 0) + a; else if (k === 'credit') cr = (cr || 0) + a; else if (k === 'balance') bal = t.s;
+            continue;
+          }
+          // a run that starts with a date in the left margin ("2-May-26 Dr Delhi Office") carries the date
+          const partCol = cols.find(c => c.k === 'part');
+          if (!cell.date.length && partCol && t.x < partCol.cx) {
+            const w = t.s.split(/\s+/);
+            const d0 = parseDate(w[0]);
+            if (d0 != null && w.length > 1) { cell.date.push(d0); cell.part.push(w.slice(1).join(' ')); continue; }
+          }
+          const k = textCol(cols, (t.x + t.x1) / 2);
+          if (k === 'debit' || k === 'credit' || k === 'balance') { if (/^(dr|cr)\.?$/i.test(t.s)) continue; cell.part.push(t.s); continue; }
+          if (k === 'date') {
+            const d = parseDate(t.s) ?? parseDate(t.s.split(/\s+/)[0]);
+            if (d != null) { cell.date.push(d); const rest = t.s.split(/\s+/).slice(1).join(' '); if (rest && parseDate(t.s) == null) cell.part.push(rest); continue; }
+            cell.part.push(t.s); continue;
+          }
+          cell[k].push(t.s);
+        }
+        const part = cell.part.join(' ').replace(LEAD, '').trim();
+        const text = (part + ' ' + rowText).toLowerCase();
+        if (/closing bal/.test(text)) {
+          const a = dr != null ? dr : cr;
+          if (a != null) {
+            const lab = drcr(rowText) || (/(^|\s)(dr|cr)\s+closing/i.test(rowText) ? rowText.match(/(^|\s)(dr|cr)\s+closing/i)[2].toLowerCase() : null);
+            // Tally prints the closing figure in the opposite column: in Debit => credit balance
+            const sideByCol = dr != null ? 'cr' : 'dr';
+            const side = lab || sideByCol;
+            res.statedClosing = side === 'cr' ? -a : a;
+          }
+          continue;
+        }
+        if (SKIP_ROW.test(part) || SKIP_ROW.test(rowText.trim())) continue;
+        if (dr == null && cr == null) {
+          if (!cell.date.length && !part && !cell.vch.length && bal) continue;
+          if (cell.date.length) lastDate = cell.date[0];
+          if (!cell.date.length && last && (part || cell.vch.length)) {
+            if (part) last.part = (last.part + ' ' + part).trim();
+            if (cell.vch.length && !last.vch) last.vch = cell.vch.join(' ');
+            else if (cell.vch.length) last.vch += cell.vch.join('');
+            if (cell.vtype.length) last.vtype = (last.vtype + ' ' + cell.vtype.join(' ')).trim();
+          }
+          continue;
+        }
+        if (!cell.date.length && !part && !cell.vch.length && !cell.vtype.length) continue; // column totals
+        const date = cell.date.length ? cell.date[0] : lastDate;
+        lastDate = date;
+        const isOpen = /opening bal/i.test(part);
+        last = { date, part: isOpen ? 'Opening Balance' : part, vtype: cell.vtype.join(' '), vch: cell.vch.join(' '), dr: dr || 0, cr: cr || 0, kind: isOpen ? 'opening' : '', bal: bal || '' };
+        res.lines.push(last);
+      }
+    });
+    if (openingFromText && !res.lines.some(l => l.kind === 'opening')) {
+      res.lines.unshift({ date: res.lines[0] ? res.lines[0].date : null, part: 'Opening Balance', vtype: '', vch: '', dr: openingFromText > 0 ? openingFromText : 0, cr: openingFromText < 0 ? -openingFromText : 0, kind: 'opening' });
+    }
+    if (res.statedClosing == null) {
+      const lb = [...res.lines].reverse().find(l => l.bal && drcr(l.bal));
+      if (lb) { const a = Math.abs(parseAmount(lb.bal)); res.statedClosing = drcr(lb.bal) === 'cr' ? -a : a; }
+    }
+    if (!headerSeen) res.warnings.push('No Debit/Credit header found. If this is a scanned PDF, enter the lines by hand or paste them from Excel.');
+    res.lines.forEach(l => delete l.bal);
+    return finishVendor(res);
+  }
+
+  /* ---------- vendor ledger: spreadsheet ---------- */
+  function parseVendorRows(rows, fileName) {
+    const res = { file: fileName || '', lines: [], warnings: [], statedClosing: null, title: '', period: '' };
+    let h = -1, col = null;
+    for (let i = 0; i < Math.min(rows.length, 60) && h < 0; i++) {
+      const c = {};
+      (rows[i] || []).forEach((v, j) => {
+        const s = String(v ?? '').trim().toLowerCase();
+        if (!s) return;
+        if (c.date == null && /^(txn |transaction |voucher |vch |posting |doc |document |invoice |bill )?date$/.test(s)) c.date = j;
+        else if (c.bal == null && /balance/.test(s)) c.bal = j;
+        else if (c.dr == null && (/^debit|\(dr\)|^dr\.?$|^charged|debit amount|withdrawal/.test(s))) c.dr = j;
+        else if (c.cr == null && (/^credit|\(cr\)|^cr\.?$|^paid|^received|credit amount|deposit/.test(s))) c.cr = j;
+        else if (c.amt == null && /^amount|^amt/.test(s)) c.amt = j;
+        else if (c.vtype == null && /type/.test(s)) c.vtype = j;
+        else if (c.vch == null && /vch|voucher|invoice|bill|ref|doc/.test(s)) c.vch = j;
+        else if (c.part == null && /particular|narration|description|account|details|remark/.test(s)) c.part = j;
+      });
+      if (c.date != null && ((c.dr != null && c.cr != null) || c.amt != null)) { h = i; col = c; }
+    }
+    if (h < 0) { res.warnings.push('No header row with Date and Debit/Credit columns found.'); return finishVendor(res); }
+    const g = (r, k) => (col[k] == null ? null : r[col[k]]);
+    let lastDate = null;
+    for (let i = h + 1; i < rows.length; i++) {
+      const r = rows[i] || [];
+      const part = String(g(r, 'part') ?? '').trim();
+      const vch = String(g(r, 'vch') ?? '').trim();
+      const vtype = String(g(r, 'vtype') ?? '').trim();
+      let dr = parseAmount(g(r, 'dr')), cr = parseAmount(g(r, 'cr'));
+      if (col.amt != null && dr == null && cr == null) { const a = parseAmount(g(r, 'amt')); if (a != null) { if (a >= 0) dr = a; else cr = -a; } }
+      const all = (part + ' ' + vtype + ' ' + r.map(x => String(x ?? '')).join(' ')).toLowerCase();
+      if (/closing bal/.test(all)) continue; // sign convention of a closing row varies by exporter; the running balance is used instead
+      const bal = parseAmount(g(r, 'bal'));
+      const isOpen = /opening/.test(all);
+      if (dr == null && cr == null && !(isOpen && bal != null)) continue;
+      if (/^(total|grand total|carried|brought)/i.test(part) || /^(total|grand total)$/i.test(String(r[0] ?? '').trim())) continue;
+      const d = parseDate(g(r, 'date'));
+      if (d == null && !isOpen && !part && !vch) continue;
+      const date = d ?? lastDate;
+      lastDate = date;
+      res.lines.push({ date, part: isOpen ? 'Opening Balance' : part, vtype, vch: vch === '—' || vch === '-' ? '' : vch, dr: dr || 0, cr: cr || 0, kind: isOpen ? 'opening' : '', bal, openOnlyBal: isOpen && dr == null && cr == null });
+    }
+    // Running balance column: learn its sign (vendor's Dr = + or -) from consecutive rows,
+    // then take an opening shown only as a balance, and the last balance as the stated closing.
+    const L = res.lines;
+    let k = 0;
+    for (let i = 1; i < L.length && !k; i++) {
+      if (L[i].bal == null || L[i - 1].bal == null || L[i].openOnlyBal) continue;
+      const v = L[i].dr - L[i].cr, step = L[i].bal - L[i - 1].bal;
+      if (Math.abs(v) < 0.005) continue;
+      if (Math.abs(step - v) < 1) k = 1; else if (Math.abs(step + v) < 1) k = -1;
+    }
+    if (k) {
+      for (const l of L) if (l.openOnlyBal) { const x = k * l.bal; l.dr = x > 0 ? x : 0; l.cr = x < 0 ? -x : 0; }
+      const lb = [...L].reverse().find(l => l.bal != null);
+      if (lb) res.statedClosing = r2(k * lb.bal);
+    } else if (L.some(l => l.openOnlyBal)) res.warnings.push('Opening balance is shown only as a balance and its Dr/Cr side could not be worked out: enter it on the Vendor lines tab.');
+    L.forEach(l => { delete l.bal; delete l.openOnlyBal; });
+    return finishVendor(res);
+  }
+
+  /* ---------- matching ---------- */
+  const NATURE = { invoice: 'inv', dn: 'pay', payment: 'pay', payrev: 'inv', jvdr: 'pay', jvcr: 'inv', opening: 'open' };
+  const VNATURE = { invoice: 'inv', refund: 'inv', dn: 'inv', payment: 'pay', cn: 'pay', ourSale: 'pay', tds: 'tds', opening: 'open' };
+  const VCAT = { invoice: 'V_INV', refund: 'V_REFUND', dn: 'V_DN', payment: 'V_PAY', cn: 'V_CN', ourSale: 'V_OURSALE', tds: 'TDS' };
+  const SCAT = { invoice: 'S_INV', payment: 'S_PAY', dn: 'S_DN', payrev: 'S_PAYREV', jvdr: 'S_JVDR', jvcr: 'S_JVCR' };
+
+  // Several "our books" exports (e.g. vendor + customer account of the same party) become one list
+  function mergeSap(list) {
+    const out = { file: list.map(s => s.file).join(', '), entries: [], warnings: [], account: list.map(s => s.account).filter(Boolean).join(', ') };
+    let n = 0;
+    for (const s of list) {
+      out.warnings.push(...s.warnings.map(w => s.file + ': ' + w));
+      for (const e of s.entries) out.entries.push({ ...e, id: 'S' + (++n), file: s.file });
+    }
+    return out;
+  }
+
+  function reconcile(sapRes, venList, opt) {
+    opt = Object.assign({ tol: 1, windowDays: 45, payWindow: 10, asOn: null }, opt || {});
+    const tol = opt.tol;
+    const asOn = opt.asOn;
+    const excluded = { sap: 0, ven: 0 };
+    const S = sapRes.entries.filter(e => { if (asOn != null && e.kind !== 'opening' && (e.postDate ?? e.date) > asOn) { excluded.sap++; return false; } return true; }).map(e => ({ ...e, m: null }));
+    const V = [];
+    venList.forEach(vr => vr.lines.forEach(l => {
+      if (asOn != null && l.kind !== 'opening' && l.date != null && l.date > asOn) { excluded.ven++; return; }
+      V.push({ ...l, m: null });
+    }));
+    const matches = [];
+    const addMatch = (ss, vv, how) => {
+      const id = 'M' + (matches.length + 1);
+      const res = r2(ss.reduce((a, e) => a + e.amt, 0) + vv.reduce((a, l) => a + l.v, 0));
+      const wht = r2(ss.reduce((a, e) => a + e.wht, 0));
+      let type;
+      if (how === 'opening') type = 'opening';
+      else if (Math.abs(res) <= tol) type = Math.abs(res) < 0.005 ? 'exact' : 'round';
+      else if (wht > 0 && Math.abs(res - wht) <= tol) type = 'tds';
+      else type = 'amtdiff';
+      const mm = { id, s: ss, v: vv, res, wht, type, how };
+      ss.forEach(e => (e.m = mm)); vv.forEach(l => (l.m = mm));
+      matches.push(mm);
+      return mm;
+    };
+    const free = a => a.filter(x => !x.m);
+    const dd = (e, l) => {
+      if (l.date == null) return 999;
+      const a = e.docDate != null ? Math.abs(e.docDate - l.date) : 999;
+      const b = e.postDate != null ? Math.abs(e.postDate - l.date) : 999;
+      return Math.min(a, b);
+    };
+    const fits = (res, wht) => Math.abs(res) <= tol ? (Math.abs(res) < 0.005 ? 0 : 1) : (wht > 0 && Math.abs(res - wht) <= tol ? 2 : -1);
+    // difference equal to a standard TDS rate on the vendor's gross figure (194Q 0.1%, 194C 1%/2%, 194J 2%/10% ...)
+    const TDS_RATES = [0.001, 0.01, 0.02, 0.05, 0.1];
+    const rateFit = (res, gross) => Math.abs(res) >= 1 && TDS_RATES.some(p => Math.abs(Math.abs(res) - p * Math.abs(gross)) <= 1.01);
+
+    // 0. opening balances
+    const so = S.filter(e => e.kind === 'opening'), vo = V.filter(l => l.kind === 'opening');
+    if (so.length || vo.length) addMatch(so, vo, 'opening');
+
+    // 0b. transfers between two of our own accounts (vendor <-> customer of the same party) cancel out
+    if (new Set(S.map(e => e.file)).size > 1) {
+      for (const a of free(S)) {
+        if (a.kind === 'opening' || a.m) continue;
+        const b = free(S).find(x => x !== a && x.file !== a.file && x.kind !== 'opening' && Math.abs(x.amt + a.amt) <= 0.005 && Math.abs((x.postDate ?? x.date) - (a.postDate ?? a.date)) <= 3);
+        if (b) addMatch([a, b], [], 'internal');
+      }
+    }
+
+    // 1. reference (invoice / note numbers)
+    const vByKey = new Map();
+    for (const l of free(V)) {
+      if (l.kind === 'payment' || l.kind === 'tds') continue;
+      for (const k of [refKey(l.vch), refKey(l.part)]) if (k) { if (!vByKey.has(k)) vByKey.set(k, []); vByKey.get(k).push(l); }
+    }
+    for (const e of free(S)) {
+      if (e.kind === 'payment') continue;
+      const keys = [refKey(e.ref), refKey(e.assign)].filter(Boolean);
+      let best = null, bs = 1e18;
+      for (const k of keys) for (const l of vByKey.get(k) || []) {
+        if (l.m || Math.sign(l.v) === Math.sign(e.amt)) continue;
+        const res = e.amt + l.v, f = fits(res, e.wht);
+        const sc = (f >= 0 ? f : 10 + Math.abs(res) / 1e6) * 1000 + dd(e, l);
+        if (sc < bs) { bs = sc; best = l; }
+      }
+      if (best) {
+        const res = e.amt + best.v;
+        // a reference hit with a wildly different amount is more likely a reused number: require amounts within 50%
+        if (fits(res, e.wht) >= 0 || Math.abs(res) <= 0.5 * Math.abs(e.amt)) addMatch([e], [best], 'reference');
+      }
+    }
+
+    // 2. one-to-one by amount (exact / rounding / net of TDS), nearest date, same nature first
+    const pairs = [];
+    const fs = free(S).filter(e => e.kind !== 'opening'), fv = free(V).filter(l => l.kind !== 'opening');
+    for (const e of fs) for (const l of fv) {
+      if (Math.sign(l.v) === Math.sign(e.amt)) continue;
+      const f = fits(e.amt + l.v, e.wht);
+      if (f < 0) continue;
+      const d = dd(e, l);
+      const same = NATURE[e.kind] === VNATURE[l.kind];
+      if (d > (same ? opt.windowDays : Math.min(opt.windowDays, 15))) continue;
+      pairs.push([same ? 0 : 1, f, d, e, l]);
+    }
+    pairs.sort((a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2]);
+    for (const [, , , e, l] of pairs) if (!e.m && !l.m) addMatch([e], [l], 'amount');
+
+    // 2b. same-nature pair whose gap is a standard TDS rate on the vendor amount (e.g. debit note net of 194Q)
+    {
+      const rp = [];
+      for (const e of free(S)) for (const l of free(V)) {
+        if (e.kind === 'opening' || l.kind === 'opening' || l.kind === 'tds') continue;
+        if (Math.sign(l.v) === Math.sign(e.amt) || NATURE[e.kind] !== VNATURE[l.kind]) continue;
+        const d = dd(e, l);
+        if (d > opt.windowDays || !rateFit(e.amt + l.v, l.v)) continue;
+        rp.push([d, e, l]);
+      }
+      rp.sort((a, b) => a[0] - b[0]);
+      for (const [, e, l] of rp) if (!e.m && !l.m) { const m = addMatch([e], [l], 'tds-rate'); m.type = 'tds'; }
+    }
+
+    // 3. grouped: one SAP document with several lines vs one vendor line, and vice versa
+    const groupBy = (arr, keyFn) => { const m = new Map(); for (const x of arr) { const k = keyFn(x); if (k == null) continue; if (!m.has(k)) m.set(k, []); m.get(k).push(x); } return m; };
+    const tryGroupS = (groups) => {
+      for (const [, g] of groups) {
+        const gs = g.filter(e => !e.m);
+        if (gs.length < 2) continue;
+        const sum = gs.reduce((a, e) => a + e.amt, 0), wht = gs.reduce((a, e) => a + e.wht, 0);
+        let best = null, bd = 1e9;
+        for (const l of free(V)) {
+          if (l.kind === 'opening' || Math.sign(l.v) === Math.sign(sum)) continue;
+          if (fits(sum + l.v, wht) < 0) continue;
+          const d = Math.min(...gs.map(e => dd(e, l)));
+          if (d <= opt.windowDays && d < bd) { bd = d; best = l; }
+        }
+        if (best) addMatch(gs, [best], 'group');
+      }
+    };
+    tryGroupS(groupBy(free(S).filter(e => e.kind !== 'opening' && e.docNo), e => e.docNo + '|' + Math.sign(e.amt)));
+    tryGroupS(groupBy(free(S).filter(e => e.kind === 'payment'), e => (e.postDate ?? e.date) + '|pay'));
+    const vGroups = groupBy(free(V).filter(l => l.kind !== 'opening'), l => l.date + '|' + l.kind);
+    for (const [, g] of vGroups) {
+      const gv = g.filter(l => !l.m);
+      if (gv.length < 2) continue;
+      const sum = gv.reduce((a, l) => a + l.v, 0);
+      let best = null, bd = 1e9;
+      for (const e of free(S)) {
+        if (e.kind === 'opening' || Math.sign(e.amt) === Math.sign(sum)) continue;
+        if (fits(e.amt + sum, e.wht) < 0) continue;
+        const d = dd(e, gv[0]);
+        if (d <= opt.windowDays && d < bd) { bd = d; best = e; }
+      }
+      if (best) addMatch([best], gv, 'group');
+    }
+
+    // 4. small subset sums for payments (combined receipts / split payments)
+    const subsetMatch = (targets, pool, tAmt, pAmt, tDate, pDate, make) => {
+      for (const t of targets) {
+        if (t.m) continue;
+        const want = -tAmt(t);
+        const cand = pool.filter(p => !p.m && Math.sign(pAmt(p)) === Math.sign(want) && Math.abs(pDate(p) - tDate(t)) <= opt.payWindow && Math.abs(pAmt(p)) <= Math.abs(want) + tol)
+          .sort((a, b) => Math.abs(pDate(a) - tDate(t)) - Math.abs(pDate(b) - tDate(t))).slice(0, 14);
+        let found = null;
+        const rec = (start, k, acc, sum) => {
+          if (found) return;
+          if (acc.length >= 2 && Math.abs(sum - want) <= tol) { found = acc.slice(); return; }
+          if (acc.length === k) return;
+          for (let i = start; i < cand.length && !found; i++) { acc.push(cand[i]); rec(i + 1, k, acc, sum + pAmt(cand[i])); acc.pop(); }
+        };
+        for (let k = 2; k <= 4 && !found; k++) rec(0, k, [], 0);
+        if (found) make(t, found);
+      }
+    };
+    const dS = e => e.postDate ?? e.date ?? 0, dV = l => l.date ?? 0;
+    subsetMatch(free(V).filter(l => l.kind === 'payment'), free(S).filter(e => e.kind === 'payment'), l => l.v, e => e.amt, dV, dS, (l, ss) => addMatch(ss, [l], 'combined'));
+    subsetMatch(free(S).filter(e => e.kind === 'payment'), free(V).filter(l => l.kind === 'payment'), e => e.amt, l => l.v, dS, dV, (e, vv) => addMatch([e], vv, 'combined'));
+
+    // 4b. same-nature amount that is unique on both sides: match whatever the date gap (late booking)
+    {
+      const fs2 = free(S).filter(e => e.kind !== 'opening'), fv2 = free(V).filter(l => l.kind !== 'opening' && l.kind !== 'tds');
+      const cands = new Map();
+      for (const e of fs2) for (const l of fv2) {
+        if (Math.sign(l.v) === Math.sign(e.amt) || NATURE[e.kind] !== VNATURE[l.kind]) continue;
+        if (fits(e.amt + l.v, e.wht) < 0 || dd(e, l) > 200) continue;
+        if (!cands.has(e)) cands.set(e, []);
+        cands.get(e).push(l);
+      }
+      const vCount = new Map();
+      for (const [, ls] of cands) for (const l of ls) vCount.set(l, (vCount.get(l) || 0) + 1);
+      for (const [e, ls] of cands) if (ls.length === 1 && vCount.get(ls[0]) === 1 && !e.m && !ls[0].m) addMatch([e], ls, 'amount-late');
+    }
+
+    // 4c. an unmatched line that exactly explains the opening difference (e.g. vendor shows nil opening
+    //     because our opening payable was already settled by a payment they recorded earlier)
+    {
+      const om = matches.find(m => m.how === 'opening');
+      if (om && Math.abs(om.res) > tol) {
+        const hitS = free(S).find(e => Math.abs(om.res + e.amt) <= tol);
+        const hitV = !hitS && free(V).find(l => Math.abs(om.res + l.v) <= tol);
+        if (hitS) { hitS.m = om; om.s.push(hitS); om.res = r2(om.res + hitS.amt); om.offset = hitS; }
+        else if (hitV) { hitV.m = om; om.v.push(hitV); om.res = r2(om.res + hitV.v); om.offset = hitV; }
+      }
+    }
+
+    // 4d. an amount difference fully explained by one unmatched vendor credit/debit note of the same size
+    for (const m of matches.filter(m => m.type === 'amtdiff')) {
+      const gap = m.res - (m.wht > 0 && m.res > m.wht ? m.wht : 0);
+      const note = free(V).find(l => (l.kind === 'cn' || l.kind === 'dn') && Math.abs(gap + l.v) <= tol && dd(m.s[0], l) <= opt.windowDays);
+      if (!note) continue;
+      note.m = m; m.v.push(note); m.note = note;
+      m.res = r2(m.res + note.v);
+      m.type = Math.abs(m.res) <= tol ? (Math.abs(m.res) < 0.005 ? 'exact' : 'round') : (m.wht > 0 && Math.abs(m.res - m.wht) <= tol ? 'tds' : 'amtdiff');
+    }
+
+    // 5. vendor TDS credits: tie each to a TDS residual of the same amount (remark only; totals unaffected)
+    const tdsPairs = matches.filter(m => m.type === 'tds');
+    for (const l of V.filter(l => !l.m && l.kind === 'tds')) {
+      const amt = -l.v;
+      let best = null, bd = 1e9;
+      for (const m of tdsPairs) {
+        if (m.tdsLink) continue;
+        if (Math.abs(m.res - amt) > tol) continue;
+        const d = Math.min(...m.s.map(e => dd(e, l)));
+        if (d < bd) { bd = d; best = m; }
+      }
+      if (best) { best.tdsLink = l; l.tdsOf = best; }
+    }
+
+    /* ---------- reconciling items ---------- */
+    const items = [];
+    const push = (cat, e, extra) => items.push(Object.assign({ cat, effect: r2(e) }, extra));
+    for (const m of matches) {
+      if (m.type === 'opening') { if (Math.abs(m.res) > 0.005) push('OPEN', -m.res, { date: null, ref: 'Opening', text: 'Opening balance as per our books vs Vendor' }); continue; }
+      if (m.type === 'tds') push('TDS', -m.res, { date: m.s[0].date, ref: m.s[0].ref, text: m.s[0].text, link: m });
+      else if (m.type === 'round') push('ROUND', -m.res, { date: m.s[0].date, ref: m.s[0].ref || m.v[0].vch, link: m });
+      else if (m.type === 'amtdiff') {
+        // part of the gap is TDS we deducted; the rest is a genuine amount difference
+        const t = m.wht > 0 && Math.sign(m.res) === 1 && m.res > m.wht ? m.wht : 0;
+        if (t) push('TDS', -t, { date: m.s[0].date, ref: m.s[0].ref, link: m });
+        push('AMT', -(m.res - t), { date: m.v[0].date ?? m.s[0].date, ref: m.v[0].vch || m.s[0].ref, text: 'ours ' + inr(-sumA(m.s) + t) + ' gross vs Vendor ' + inr(sumV(m.v)), link: m });
+      }
+    }
+    for (const e of S) if (!e.m) push(SCAT[e.kind] || (e.amt < 0 ? 'S_INV' : 'S_DN'), -e.amt, { date: e.date, ref: e.ref, text: e.text, docNo: e.docNo, line: e });
+    for (const l of V) if (!l.m) push(VCAT[l.kind] || (l.v > 0 ? 'V_INV' : 'V_CN'), -l.v, { date: l.date, ref: l.vch, text: l.part, line: l });
+
+    const ourBal = r2(S.reduce((a, e) => a + e.amt, 0));
+    const vendorBal = r2(V.reduce((a, l) => a + l.v, 0));
+    const ourBalVendorSense = r2(-ourBal);
+    const totalEffect = r2(items.reduce((a, i) => a + i.effect, 0));
+    const stats = {
+      sapLines: S.length, venLines: V.length,
+      sapMatched: S.filter(e => e.m && e.kind !== 'opening').length, venMatched: V.filter(l => l.m && l.kind !== 'opening').length,
+      sapOpen: S.filter(e => !e.m).length, venOpen: V.filter(l => !l.m && !l.tdsOf).length,
+      matches: matches.length, excluded
+    };
+    return { S, V, matches, items, vendorBal, ourBal, ourBalVendorSense, totalEffect, unexplained: r2(vendorBal + totalEffect - ourBalVendorSense), stats, opt };
+  }
+  function sumA(a) { return a.reduce((x, e) => x + e.amt, 0); }
+  function sumV(a) { return a.reduce((x, l) => x + l.v, 0); }
+
+  /* ---------- labels & remarks ---------- */
+  const CATS = {
+    OPEN: 'Opening balance difference',
+    S_INV: 'Invoice booked by us but not recorded by Vendor',
+    S_PAY: 'Payment made by us but not recorded by Vendor',
+    S_DN: 'Debit Note raised by us but not credited by Vendor',
+    S_PAYREV: 'Payment reversal in our books not in Vendor ledger',
+    S_JVDR: 'Debit entry (JV) in our books not in Vendor ledger',
+    S_JVCR: 'Credit entry (JV) in our books not in Vendor ledger',
+    V_INV: 'Invoice raised by Vendor but not booked by us',
+    V_DN: 'Debit Note raised by Vendor but not booked by us',
+    V_REFUND: 'Payment / refund by Vendor not recorded by us',
+    V_PAY: 'Payment recorded by Vendor but not in our books',
+    V_CN: 'Credit Note issued by Vendor but not recorded by us',
+    V_OURSALE: 'Purchase by Vendor from us not in this ledger (check customer account)',
+    TDS: 'TDS deducted by us but not credited by Vendor',
+    ROUND: 'Rounding differences',
+    AMT: 'Difference in amount'
+  };
+  // categories summed into one line on the statement
+  const AGG = new Set(['TDS', 'ROUND', 'OPEN']);
+
+  function inr(n) {
+    if (n == null || isNaN(n)) return '';
+    const neg = n < 0; n = Math.abs(n);
+    let [i, f] = n.toFixed(2).split('.');
+    const last3 = i.slice(-3), rest = i.slice(0, -3);
+    i = (rest ? rest.replace(/\B(?=(\d{2})+(?!\d))/g, ',') + ',' : '') + last3;
+    return (neg ? '-' : '') + i + '.' + f;
+  }
+
+  function sapRemark(e) {
+    const m = e.m;
+    if (!m) return CATS[SCAT[e.kind]] || 'Not in Vendor ledger';
+    if (m.type === 'opening') {
+      if (m.offset === e) return 'Settles opening balance - Vendor shows opening net of this';
+      return Math.abs(m.res) > 0.005 ? 'Opening Diff' : m.offset ? 'Opening Diff - offset by ' + (m.offset.docNo || m.offset.vch || 'entry') : 'Opening matching';
+    }
+    if (m.how === 'internal') return 'Transfer between our accounts - nets off';
+    const multi = m.note ? ' (Vendor invoice less their note ' + (m.note.vch || '') + ' ' + inr(-m.note.v) + ')'
+      : m.s.length > 1 ? ' (part of ' + m.s.length + ' lines vs 1 vendor entry)' : m.v.length > 1 ? ' (vendor shows ' + m.v.length + ' entries)' : '';
+    if (m.type === 'exact') return 'OK & Matching' + multi;
+    if (m.type === 'round') return 'Matching - rounding diff ' + inr(m.res) + multi;
+    if (m.type === 'tds') return 'TDS deducted by us ' + inr(Math.abs(m.res)) + (m.how === 'tds-rate' ? ' (difference = standard TDS rate)' : '') +(m.tdsLink ? ' - credited by Vendor' : ' - not credited by Vendor') + multi;
+    return 'Amount differs - Vendor ' + inr(sumV(m.v)) + ' vs ours ' + inr(-sumA(m.s)) + (m.wht ? ' + TDS ' + inr(m.wht) : '') + multi;
+  }
+  function venRemark(l) {
+    if (l.tdsOf) return 'TDS credited by Vendor';
+    const m = l.m;
+    if (!m) return l.kind === 'tds' ? 'TDS credited by Vendor (set off in TDS line)' : CATS[VCAT[l.kind]] || 'Not in our books';
+    if (m.note === l) return 'Note adjusted against ' + (m.s[0].ref || 'invoice') + ' in our books';
+    return m.type === 'opening' ? (m.offset === l ? 'Offsets opening difference' : 'Opening') : m.type === 'amtdiff' ? 'Amount differs - ours ' + inr(-sumA(m.s)) + ' vs Vendor ' + inr(sumV(m.v)) : 'Matched' + (m.type === 'tds' ? ' (net of TDS)' : '') + (m.s.length > 1 ? ' (' + m.s.length + ' lines in our books)' : '');
+  }
+
+  // Statement lines: per-item for documents, aggregated for TDS / rounding / opening
+  function statement(result) {
+    const add = [], less = [];
+    const agg = {};
+    for (const it of result.items) {
+      if (AGG.has(it.cat)) { agg[it.cat] = r2((agg[it.cat] || 0) + it.effect); continue; }
+      const row = { cat: it.cat, label: CATS[it.cat] + (it.cat === 'AMT' ? ' - ' + (it.text || '') : ''), ref: it.ref || '', date: it.date, amount: Math.abs(it.effect), effect: it.effect };
+      (it.effect > 0 ? add : less).push(row);
+    }
+    for (const k of ['OPEN', 'TDS', 'ROUND']) {
+      const e = agg[k];
+      if (!e || Math.abs(e) < 0.005) continue;
+      let label = CATS[k];
+      if (k === 'TDS' && e > 0) label = 'TDS credited by Vendor in excess of TDS deducted by us';
+      (e > 0 ? add : less).push({ cat: k, label, ref: '', date: null, amount: Math.abs(e), effect: e });
+    }
+    const order = Object.keys(CATS);
+    const srt = (a, b) => order.indexOf(a.cat) - order.indexOf(b.cat) || (a.date ?? 0) - (b.date ?? 0);
+    add.sort(srt); less.sort(srt);
+    return { add, less };
+  }
+
+  const api = { mergeSap, parseDate, parseAmount, fmtDay, dayNum, dayParts, inr, refKey, parseSapRows, parseVendorPdf, parseVendorRows, reconcile, statement, sapRemark, venRemark, CATS, classifyVendor, finishVendor };
+  if (typeof module !== 'undefined' && module.exports) module.exports = api;
+  root.RecoEngine = api;
+})(typeof globalThis !== 'undefined' ? globalThis : this);
