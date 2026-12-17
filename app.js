@@ -513,15 +513,29 @@
   });
 
   /* ---------- install as Chrome app ---------- */
-  let deferred = null;
-  const standalone = () => matchMedia('(display-mode: standalone)').matches;
-  addEventListener('beforeinstallprompt', e => { e.preventDefault(); deferred = e; if (!standalone()) $('installBtn').hidden = false; });
-  addEventListener('appinstalled', () => { $('installBtn').hidden = true; deferred = null; });
-  $('installBtn').addEventListener('click', async () => {
-    if (!deferred) return;
-    deferred.prompt();
-    await deferred.userChoice;
-    deferred = null; $('installBtn').hidden = true;
+  let deferred = null, installed = false;
+  const ib = $('installBtn');
+  const standalone = () => matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+  const setInstalled = () => { installed = true; deferred = null; ib.textContent = 'Installed ✓'; ib.classList.remove('primary'); };
+  if (standalone() || location.protocol === 'chrome-extension:') ib.hidden = true;
+  addEventListener('beforeinstallprompt', e => { e.preventDefault(); deferred = e; installed = false; ib.textContent = 'Install app'; ib.classList.add('primary'); });
+  addEventListener('appinstalled', setInstalled);
+  if (navigator.getInstalledRelatedApps) navigator.getInstalledRelatedApps().then(a => { if (a.length) setInstalled(); }).catch(() => { });
+  function installHelp(title, html) { $('installTitle').textContent = title; $('installBody').innerHTML = html; $('installDlg').showModal(); }
+  $('installClose').addEventListener('click', () => $('installDlg').close());
+  ib.addEventListener('click', async () => {
+    if (deferred) {
+      deferred.prompt();
+      const choice = await deferred.userChoice;
+      deferred = null;
+      if (choice.outcome === 'accepted') setInstalled();
+      return;
+    }
+    if (installed) {
+      installHelp('Vendor Reco is installed', '<p>Open it from the <b>Start menu</b> or desktop (search "Vendor Reco"), or click <b>Open in app</b> in Chrome\'s address bar.</p><p>To remove it: open the app, click the three dots at its top right, then <b>Uninstall Vendor Reco</b>.</p>');
+      return;
+    }
+    installHelp('Install Vendor Reco', '<p>In Chrome, click the <b>install icon</b> at the right end of the address bar, or open the three-dot menu → <b>Cast, save and share</b> → <b>Install page as app</b>.</p><p>If you see <b>Open in app</b> in the address bar, it is already installed on this computer.</p>');
   });
   if ('serviceWorker' in navigator && /^https?:/.test(location.protocol)) navigator.serviceWorker.register('sw.js').catch(() => { });
 

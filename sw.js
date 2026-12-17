@@ -1,6 +1,6 @@
 /* Offline support: app files are cached on install; when the local server is running,
    fresh copies are fetched (network first) so updates show up on the next launch. */
-const CACHE = 'vendor-reco-v2';
+const CACHE = 'vendor-reco-v3';
 const FILES = ['./', 'index.html', 'app.js', 'engine.js', 'manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-512.png',
   'lib/xlsx.full.min.js', 'lib/pdf.min.js', 'lib/pdf.worker.min.js', 'lib/exceljs.min.js'];
 

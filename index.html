@@ -109,7 +109,7 @@ dialog .acts{display:flex;gap:10px;justify-content:flex-end;margin-top:12px;flex
   <div><h1>Vendor Reco</h1><p>SAP vendor ledger vs vendor's statement</p></div>
   <div class="grow"></div>
   <button class="btn small" id="newBtn" type="button">New reco</button>
-  <button class="btn small primary" id="installBtn" type="button" hidden>Install app</button>
+  <button class="btn small primary" id="installBtn" type="button">Install app</button>
 </header>
 
 <main>
@@ -186,6 +186,12 @@ dialog .acts{display:flex;gap:10px;justify-content:flex-end;margin-top:12px;flex
   <p class="help">Copy rows from Excel with columns in this order: Date, Particulars, Vch No, Debit, Credit (Vch Type optional as 6th). Debit = their invoice to us, Credit = our payment / their credit note.</p>
   <textarea id="pasteTxt" placeholder="05-06-2026	Sales	26-27/UP/072	3097500	"></textarea>
   <div class="acts"><button class="btn" type="button" id="pasteCancel">Cancel</button><button class="btn primary" type="button" id="pasteOk">Add lines</button></div>
+</dialog>
+
+<dialog id="installDlg">
+  <h3 id="installTitle">Install Vendor Reco</h3>
+  <div id="installBody" class="help"></div>
+  <div class="acts"><button class="btn primary" type="button" id="installClose">OK</button></div>
 </dialog>
 
 <script src="lib/xlsx.full.min.js"></script>
