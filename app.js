@@ -75,24 +75,28 @@
 
   function tagLines(res) { res.lines.forEach(l => { if (!l.uid) l.uid = 'L' + (++st.uid); }); return res; }
 
+  // one vendor statement file -> source (PDF ledger, Excel ledger, or Excel of invoices + payments received)
+  async function readVenFile(f) {
+    if (isPdf(f)) {
+      const pages = await readPdf(f);
+      return { name: f.name, type: 'pdf', parsed: tagLines(E.parseVendorPdf(pages, f.name)) };
+    }
+    const sheets = await readSheets(f);
+    const tries = sheets.map(s => ({ s, p: E.parseVendorRows(s.rows, f.name) })).sort((a, b) => b.p.lines.length - a.p.lines.length);
+    const src = { name: f.name, type: 'sheet', sheets, sheet: tries[0].s.name };
+    // a hand-kept sheet of invoices and payments received (no running balance) is read as such
+    const ip = E.parseVendorInvPay(sheets, f.name);
+    const ledgerN = tries[0].p.lines.length;
+    src.mode = ip.lines.length && !ip.ledgerLike && (!ledgerN || ip.lines.length > ledgerN) ? 'invpay' : 'ledger';
+    src.parsed = tagLines(src.mode === 'invpay' ? ip : tries[0].p);
+    return src;
+  }
+
   async function addVen(files) {
     for (const f of files) {
       busy('Reading ' + f.name + ' ...');
       try {
-        let src;
-        if (isPdf(f)) {
-          const pages = await readPdf(f);
-          src = { name: f.name, type: 'pdf', parsed: tagLines(E.parseVendorPdf(pages, f.name)) };
-        } else {
-          const sheets = await readSheets(f);
-          const tries = sheets.map(s => ({ s, p: E.parseVendorRows(s.rows, f.name) })).sort((a, b) => b.p.lines.length - a.p.lines.length);
-          src = { name: f.name, type: 'sheet', sheets, sheet: tries[0].s.name };
-          // a hand-kept sheet of invoices and payments received (no running balance) is read as such
-          const ip = E.parseVendorInvPay(sheets, f.name);
-          const ledgerN = tries[0].p.lines.length;
-          src.mode = ip.lines.length && !ip.ledgerLike && (!ledgerN || ip.lines.length > ledgerN) ? 'invpay' : 'ledger';
-          src.parsed = tagLines(src.mode === 'invpay' ? ip : tries[0].p);
-        }
+        const src = await readVenFile(f);
         st.ven.push(src);
         if (!$('vName').value && src.parsed.title) $('vName').value = cleanTitle(src.parsed.title);
       } catch (e) { flash('Could not read ' + f.name + ': ' + e.message); }
@@ -195,9 +199,26 @@
 
   /* ---------- run ---------- */
   function dirty() { if (st.result) $('runBtn').classList.add('dirty'); }
+  /* ---------- memory: each vendor's remarks, "read as" choices and open items, kept for the next reco ---------- */
+  const MKEY = 'vreco.mem.';
+  function memKey() {
+    const acct = st.sap.flatMap(s => s.parsed).map(p => p.account).find(Boolean);
+    return MKEY + (acct ? 'acct:' + String(acct).split(',')[0].trim() : 'name:' + vendorName().toLowerCase());
+  }
+  function loadMem() { try { return JSON.parse(localStorage.getItem(memKey()) || '{}'); } catch (e) { return {}; } }
+  function saveMem(m) { try { localStorage.setItem(memKey(), JSON.stringify(m)); } catch (e) { } }
+  const stableS = e => 'S|' + e.docNo + '|' + e.amt;
+  const stableV = l => 'V|' + (l.vch || '') + '|' + fd(l.date) + '|' + r2((l.dr || 0) - (l.cr || 0));
+  const itemKey = x => x.cat + '|' + (x.ref || '') + '|' + x.amount;
+  function memEdit(fn) { const m = loadMem(); fn(m); saveMem(m); }
+
   function run() {
     saveSettings();
     busy('Matching ...');
+    const mem = loadMem();
+    let carried = 0;
+    // "read as" choices made for this vendor last time
+    st.ven.forEach(v => v.parsed.lines.forEach(l => { const k = mem.kind && mem.kind[stableV(l)]; if (k && !l.kindSet) { l.kindSet = k; carried++; } }));
     const sapRes = E.mergeSap(st.sap.flatMap(s => s.parsed));
     const vens = st.ven.map(v => E.finishVendor(v.parsed));
     let n = 0;
@@ -205,6 +226,25 @@
     const asOn = $('asOn').value ? E.parseDate($('asOn').value) : null;
     st.result = E.reconcile(sapRes, vens, { tol: Math.max(0, +$('tol').value || 0), windowDays: Math.max(1, +$('win').value || 45), asOn });
     st.sapRes = sapRes; st.vens = vens;
+    // remarks written for this vendor last time
+    const r = st.result;
+    if (mem.rem) {
+      r.S.forEach(e => { const t = mem.rem[stableS(e)]; if (t && !(sKey(e) in st.rem)) { st.rem[sKey(e)] = t; carried++; } });
+      r.V.forEach(l => { const t = mem.rem[stableV(l)]; if (t && !(('V|' + l.uid) in st.rem)) { st.rem['V|' + l.uid] = t; carried++; } });
+    }
+    // open items: remember since when each one has been open
+    const s0 = E.statement(r), items = {}, today = r.refDay;
+    st.since = {};
+    let bf = 0;
+    for (const x of s0.add.concat(s0.less)) {
+      const k = itemKey(x), first = mem.items && mem.items[k] != null ? mem.items[k] : today;
+      items[k] = first; st.since[k] = first;
+      if (today != null && first < today) bf++;
+    }
+    st.memInfo = { last: mem.last || null, carried, bf };
+    mem.items = items;
+    mem.last = { asOn: today, vendor: vendorName(), at: Date.now() };
+    saveMem(mem);
     $('runBtn').classList.remove('dirty');
     busy('');
     $('empty').hidden = true; $('out').hidden = false;
@@ -222,6 +262,7 @@
   const companyName = () => $('cName').value.trim() || 'our books';
   function asOnDay() {
     if ($('asOn').value) return E.parseDate($('asOn').value);
+    if (st.result.refDay != null) return st.result.refDay;
     const r = st.result; let mx = null;
     r.V.forEach(l => { if (l.date != null && (mx == null || l.date > mx)) mx = l.date; });
     if (mx == null) r.S.forEach(e => { const d = e.postDate ?? e.date; if (d != null && (mx == null || d > mx)) mx = d; });
@@ -232,14 +273,15 @@
   function status(m, isVen, l) {
     if (isVen && l && l.tdsOf) return ['TDS', 't-tds'];
     if (!m) return ['Open', 't-open'];
-    return { exact: ['Matched', 't-ok'], round: ['Rounding', 't-ok'], tds: ['TDS', 't-tds'], amtdiff: ['Differs', 't-mid'], opening: ['Opening', 't-mid'] }[m.type] || ['Matched', 't-ok'];
+    if (m.how === 'reversal') return ['Reversed', 't-mid'];
+    return { exact: ['Matched', 't-ok'], round: ['Rounding', 't-ok'], tds: ['TDS', 't-tds'], tcs: ['TCS', 't-tds'], gst: ['GST diff', 't-mid'], amtdiff: ['Differs', 't-mid'], opening: ['Opening', 't-mid'] }[m.type] || ['Matched', 't-ok'];
   }
   function allocations(r) {
     const asPer = new Map();
     for (const m of r.matches) {
       if (!m.s.length) continue;
       const sumV = m.v.reduce((a, l) => a + l.v, 0);
-      if (m.how === 'internal') { m.s.forEach(e => asPer.set(e.id, 0)); continue; }
+      if (m.how === 'internal' || m.how === 'reversal') { m.s.forEach(e => asPer.set(e.id, 0)); continue; }
       if (m.how === 'opening') { m.s.forEach((e, i) => asPer.set(e.id, i === 0 ? r2(sumV) : 0)); continue; }
       let rem = sumV;
       m.s.forEach((e, i) => { if (i < m.s.length - 1) { asPer.set(e.id, -e.amt); rem += e.amt; } else asPer.set(e.id, r2(rem)); });
@@ -249,7 +291,7 @@
   const sKey = e => 'S|' + e.file + '|' + e.row;
   const remS = e => st.rem[sKey(e)] ?? E.sapRemark(e);
   const remV = l => st.rem['V|' + l.uid] ?? E.venRemark(l);
-  const vendorOnly = r => r.V.filter(l => !l.m || !l.m.s.length);
+  const vendorOnly = r => r.V.filter(l => !l.m || (!l.m.s.length && l.m.how !== 'reversal'));
 
   /* ---------- render ---------- */
   function render() {
@@ -267,6 +309,10 @@
       v.warnings.forEach(w => notes.push(['', v.file + ': ' + w]));
     });
     st.sapRes.warnings.forEach(w => notes.push(['', w]));
+    const mi = st.memInfo;
+    if (mi && mi.last && (mi.carried || mi.bf)) notes.push(['', 'Last reco of this vendor was as on ' + fd(mi.last.asOn) + '. ' + (mi.carried ? mi.carried + ' remark(s) / setting(s) carried forward (in yellow). ' : '') + (mi.bf ? mi.bf + ' item(s) still open from then, marked "b/f".' : '')]);
+    if (r.stats.dupS || r.stats.dupV) notes.push(['err', 'Possible duplicate entries: ' + r.stats.dupS + ' in our books, ' + r.stats.dupV + ' in the vendor ledger (same reference and amount). See the Statement.']);
+    if (r.stats.after) notes.push(['', r.stats.after + ' entr' + (r.stats.after === 1 ? 'y' : 'ies') + ' in our books are dated after the vendor statement ends (' + fd(r.venEnd) + '): shown separately on the Statement.']);
     const clr = r.stats.excluded.clearing || [];
     if (clr.length) notes.push(['', clr.length + ' SAP clearing entr' + (clr.length === 1 ? 'y' : 'ies') + ' (net nil) left out of the reco: listed on the Checks tab.']);
     if (r.stats.excluded.sap || r.stats.excluded.ven) notes.push(['', 'Left out after the as-on date: ' + r.stats.excluded.sap + ' SAP and ' + r.stats.excluded.ven + ' vendor lines.']);
@@ -286,17 +332,77 @@
     const r = st.result, s = E.statement(r);
     const vb = r.vendorBal, addT = r2(s.add.reduce((a, x) => a + x.amount, 0)), lessT = r2(s.less.reduce((a, x) => a + x.amount, 0));
     const ours = r2(vb + addT - lessT);
-    const line = x => `<tr><td>${esc(x.label)}</td><td>${esc(x.ref)}</td><td>${fd(x.date)}</td><td class="n">${inr(x.amount)}</td><td></td></tr>`;
-    $('stmtTbl').innerHTML = `<thead><tr><th>Particulars</th><th>Reference</th><th>Date</th><th class="n">Amount ₹</th><th class="n">Total ₹</th></tr></thead><tbody>
-      <tr class="big"><td>Closing balance as per ${esc(vendorName())}${derivedNote() ? `<br><small style="font-weight:400;font-size:13px;color:var(--mute)">${esc(derivedNote().trim())}</small>` : ''}</td><td>${vSide(vb)}</td><td></td><td></td><td class="n">${inr(vb)}</td></tr>
-      <tr class="sec"><td colspan="5">Add</td></tr>${s.add.map(line).join('') || '<tr><td colspan="5">Nil</td></tr>'}
-      <tr class="tot"><td>Total additions</td><td></td><td></td><td></td><td class="n">${inr(addT)}</td></tr>
-      <tr class="sec less"><td colspan="5">Less</td></tr>${s.less.map(line).join('') || '<tr><td colspan="5">Nil</td></tr>'}
-      <tr class="tot"><td>Total deductions</td><td></td><td></td><td></td><td class="n">${inr(lessT)}</td></tr>
-      <tr class="big"><td>Closing balance as per ${esc(companyName())}</td><td>${ours >= 0 ? 'Cr in our books' : 'Dr in our books'}</td><td></td><td></td><td class="n">${inr(ours)}</td></tr>
-      <tr><td>Balance in SAP (vendor ledger)</td><td>${oSide(r.ourBal)}</td><td></td><td></td><td class="n">${inr(r.ourBalVendorSense)}</td></tr>
-      <tr class="tot"><td>Differences</td><td></td><td></td><td></td><td class="n">${inr(r2(ours - r.ourBalVendorSense))}</td></tr></tbody>`;
+    const line = x => `<tr><td>${esc(x.label)}${bfTag(x)}</td><td>${esc(x.ref)}</td><td>${fd(x.date)}</td><td class="n">${x.age == null ? '' : x.age}</td><td class="n">${inr(x.amount)}</td><td></td></tr>`;
+    $('stmtTbl').innerHTML = `<thead><tr><th>Particulars</th><th>Reference</th><th>Date</th><th class="n">Days</th><th class="n">Amount ₹</th><th class="n">Total ₹</th></tr></thead><tbody>
+      <tr class="big"><td>Closing balance as per ${esc(vendorName())}${derivedNote() ? `<br><small style="font-weight:400;font-size:13px;color:var(--mute)">${esc(derivedNote().trim())}</small>` : ''}</td><td>${vSide(vb)}</td><td></td><td></td><td></td><td class="n">${inr(vb)}</td></tr>
+      <tr class="sec"><td colspan="6">Add</td></tr>${s.add.map(line).join('') || '<tr><td colspan="6">Nil</td></tr>'}
+      <tr class="tot"><td>Total additions</td><td></td><td></td><td></td><td></td><td class="n">${inr(addT)}</td></tr>
+      <tr class="sec less"><td colspan="6">Less</td></tr>${s.less.map(line).join('') || '<tr><td colspan="6">Nil</td></tr>'}
+      <tr class="tot"><td>Total deductions</td><td></td><td></td><td></td><td></td><td class="n">${inr(lessT)}</td></tr>
+      <tr class="big"><td>Closing balance as per ${esc(companyName())}</td><td>${ours >= 0 ? 'Cr in our books' : 'Dr in our books'}</td><td></td><td></td><td></td><td class="n">${inr(ours)}</td></tr>
+      <tr><td>Balance in SAP (vendor ledger)</td><td>${oSide(r.ourBal)}</td><td></td><td></td><td></td><td class="n">${inr(r.ourBalVendorSense)}</td></tr>
+      <tr class="tot"><td>Differences</td><td></td><td></td><td></td><td></td><td class="n">${inr(r2(ours - r.ourBalVendorSense))}</td></tr></tbody>`;
+    renderLetter();
   }
+
+  // open since an earlier reco of this vendor
+  function bfTag(x) {
+    const k = st.since && st.since[itemKey(x)], now = st.result && st.result.refDay;
+    return k != null && now != null && k < now ? ` <span class="tag t-mid" title="Open since the reco as on ${fd(k)}">b/f ${fd(k)}</span>` : '';
+  }
+  const bucket = age => (age == null ? '-' : age <= 30 ? '0-30 days' : age <= 60 ? '31-60 days' : age <= 90 ? '61-90 days' : 'Over 90 days');
+  const BUCKETS = ['0-30 days', '31-60 days', '61-90 days', 'Over 90 days', '-'];
+
+  /* ---------- balance confirmation letter ---------- */
+  function letterText() {
+    const r = st.result, s = E.statement(r);
+    const vb = r.vendorBal, ours = r.ourBalVendorSense, asOn = fd(asOnDay());
+    const rows = s.add.concat(s.less);
+    const sideOurs = b => (b >= 0 ? 'Cr in our books (payable by us to you)' : 'Dr in our books (advance recoverable from you)');
+    const sideVen = b => (b >= 0 ? 'Dr in your books (payable by us)' : 'Cr in your books (advance received from us)');
+    const pick = cats => rows.filter(x => cats.includes(x.cat));
+    const list = xs => xs.map((x, i) => `   ${i + 1}. ${x.date != null ? fd(x.date) + '  ' : ''}${x.ref ? x.ref + '  ' : ''}Rs. ${inr(x.amount)}`).join('\n');
+    const sec = [];
+    const add = (title, xs, ask) => { if (xs.length) sec.push(`${String.fromCharCode(65 + sec.length)}. ${title}  (total Rs. ${inr(r2(xs.reduce((a, x) => a + x.amount, 0)))})\n${list(xs)}${ask ? '\n   ' + ask : ''}`); };
+    add('Payments made by us but not recorded in your books', pick(['S_PAY', 'S_PAY_AFTER']), 'Please account for these payments; UTR details can be shared on request.');
+    add('TDS deducted by us but not credited in your books', pick(['TDS']), 'Please account for the TDS as per Form 26AS / our TDS certificates (Form 16A).');
+    add('Debit notes raised by us but not credited by you', pick(['S_DN', 'S_DN_AFTER']), 'Please issue the credit notes / account for these debit notes.');
+    add('Invoices in your ledger not received / not booked by us', pick(['V_INV', 'V_DN']), 'Please send copies of these invoices with proof of delivery.');
+    add('Credit notes issued by you not received by us', pick(['V_CN']), 'Please send copies of these credit notes.');
+    add('Payments shown by you that are not in our books', pick(['V_PAY', 'V_REFUND']), 'Please share the payment details (date, UTR).');
+    add('Invoices booked by us but not shown in your ledger', pick(['S_INV', 'S_INV_AFTER']), 'Please check and confirm.');
+    add('TCS / GST / amount differences', pick(['TCS', 'GST', 'AMT']), 'Please check the amounts and confirm.');
+    add('Possible duplicate entries', pick(['S_DUP', 'V_DUP']), 'Please check whether these have been entered twice.');
+    const used = new Set(['S_PAY', 'S_PAY_AFTER', 'TDS', 'S_DN', 'S_DN_AFTER', 'V_INV', 'V_DN', 'V_CN', 'V_PAY', 'V_REFUND', 'S_INV', 'S_INV_AFTER', 'TCS', 'GST', 'AMT', 'S_DUP', 'V_DUP', 'ROUND']);
+    add('Other differences', rows.filter(x => !used.has(x.cat)), '');
+    return `To,
+${vendorName()}
+
+Subject: Confirmation of balance as on ${asOn}
+
+Dear Sir / Madam,
+
+As per our books of account, the balance of your account as on ${asOn} is Rs. ${inr(Math.abs(ours))} ${sideOurs(ours)}.
+As per the statement received from you, the balance is Rs. ${inr(Math.abs(vb))} ${sideVen(vb)}.
+${Math.abs(r2(vb - ours)) < 0.01 ? 'The balances agree.' : 'The difference of Rs. ' + inr(Math.abs(r2(vb - ours))) + ' is explained by the items below. Please check them and account for them at your end.'}
+
+${sec.join('\n\n') || 'There are no reconciling items.'}
+
+Kindly confirm the balance as per our books, or send your reconciliation, within 7 days of receipt of this letter. If we do not hear from you, the balance as per our books will be treated as confirmed.
+
+Regards,
+For ${companyName()}
+Accounts Department`;
+  }
+  function renderLetter() { if ($('letterTxt')) $('letterTxt').value = letterText(); }
+  $('copyLetter').addEventListener('click', async () => {
+    try { await navigator.clipboard.writeText($('letterTxt').value); busy('Letter copied. Paste it into your email.'); }
+    catch (e) { $('letterTxt').select(); document.execCommand('copy'); busy('Letter copied.'); }
+  });
+  $('mailLetter').addEventListener('click', () => {
+    const body = $('letterTxt').value, subj = 'Confirmation of balance as on ' + fd(asOnDay()) + ' - ' + companyName();
+    location.href = 'mailto:?subject=' + encodeURIComponent(subj) + '&body=' + encodeURIComponent(body.length > 1800 ? body.slice(0, 1800) + '\n...' : body);
+  });
 
   function renderOurs() {
     const r = st.result, asPer = allocations(r);
@@ -351,19 +457,27 @@
     const rowsS = st.sap.flatMap(s => s.parsed).map(p => `<tr><td>${esc(p.file)}</td><td class="n">${p.entries.length}</td><td class="n">${inr(p.entries.reduce((a, e) => a + e.amt, 0))}</td><td>${esc(p.account)}</td></tr>`).join('');
     const kinds = {};
     r.matches.forEach(m => { kinds[m.how] = (kinds[m.how] || 0) + 1; });
-    const HOW = { opening: 'Opening balances', internal: 'Transfers between our accounts', reference: 'By invoice / note number', amount: 'By amount and date', 'tds-rate': 'Difference = standard TDS rate', group: 'Several lines vs one entry', combined: 'Combined payments (sum of 2-4)', 'amount-late': 'Unique amount, booked late' };
+    const HOW = { opening: 'Opening balances', internal: 'Transfers between our accounts', reference: 'By invoice / note number', 'ref-number': 'By invoice serial no. (prefix / year dropped)', reversal: 'Reversal / cancelled pairs (net nil)', po: 'By PO number', utr: 'By UTR / cheque / transaction no.', amount: 'By amount and date', 'tds-rate': 'Difference = standard TDS rate', 'tcs-rate': 'Difference = TCS charged by vendor', 'gst-rate': 'Difference = GST on one side', group: 'Several lines vs one entry', combined: 'Combined payments (sum of 2-4)', 'amount-late': 'Unique amount, booked late' };
     $('checks').innerHTML = `<h3>Vendor statements read</h3><div class="scroll"><table><thead><tr><th>File</th><th class="n">Lines</th><th class="n">Opening (Dr +)</th><th class="n">Closing read</th><th class="n">Closing printed</th><th>Check</th></tr></thead><tbody>${rowsV}</tbody></table></div>
       <h3 style="margin-top:22px">SAP lines read</h3><div class="scroll"><table><thead><tr><th>Source</th><th class="n">Lines</th><th class="n">Balance (Cr -)</th><th>Account</th></tr></thead><tbody>${rowsS}</tbody></table></div>
       ${(r.stats.excluded.clearing || []).length ? `<h3 style="margin-top:22px">SAP clearing entries left out (net nil)</h3><div class="scroll"><table><thead><tr><th>Document</th><th>Type</th><th>Posting date</th><th>Sp. G/L</th><th class="n">Amount</th><th>Text</th></tr></thead><tbody>${r.stats.excluded.clearing.map(e => `<tr><td>${esc(e.docNo)}</td><td>${esc(e.docType)}</td><td>${fd(e.postDate ?? e.date)}</td><td>${esc(e.sgl)}</td><td class="n">${inr(e.amt)}</td><td>${esc(e.text)}</td></tr>`).join('')}</tbody></table></div>` : ''}
       <h3 style="margin-top:22px">How matches were made</h3><div class="scroll"><table><tbody>${Object.entries(kinds).map(([k, n]) => `<tr><td>${esc(HOW[k] || k)}</td><td class="n">${n}</td></tr>`).join('')}</tbody></table></div>
-      <p class="help">Proof: balance per vendor + additions - deductions = balance per SAP; unexplained ${inr(r.unexplained)}.</p>`;
+      <h3 style="margin-top:22px">Open items by age (as on ${fd(asOnDay())})</h3><div class="scroll"><table><thead><tr><th>Age</th><th class="n">Items</th><th class="n">Add ₹</th><th class="n">Less ₹</th></tr></thead><tbody>${ageRows(E.statement(r)).map(b => `<tr><td>${b.name}</td><td class="n">${b.n}</td><td class="n">${inr(b.add)}</td><td class="n">${inr(b.less)}</td></tr>`).join('')}</tbody></table></div>
+      <p class="help">Proof: balance per vendor + additions - deductions = balance per SAP; unexplained ${inr(r.unexplained)}.</p>
+      <p class="help">Remarks, "Read as" choices and open items of this vendor are remembered on this computer for the next reco. <button class="link" type="button" id="forgetMem">Forget them for this vendor</button></p>`;
+    $('forgetMem').addEventListener('click', () => { try { localStorage.removeItem(memKey()); } catch (e) { } st.since = {}; st.memInfo = null; busy('Saved remarks and history for this vendor cleared.'); });
+  }
+  function ageRows(s) {
+    const out = BUCKETS.map(name => ({ name, n: 0, add: 0, less: 0 }));
+    for (const x of s.add.concat(s.less)) { const b = out[BUCKETS.indexOf(bucket(x.age))]; b.n++; if (x.effect > 0) b.add = r2(b.add + x.amount); else b.less = r2(b.less + x.amount); }
+    return out.filter(b => b.n);
   }
 
   /* ---------- tabs & filters ---------- */
   function showTab(t) {
     st.tab = t;
     document.querySelectorAll('.tabs [role=tab]').forEach(b => b.setAttribute('aria-selected', String(b.dataset.tab === t)));
-    ['stmt', 'ours', 'ven', 'chk'].forEach(k => { $('pane-' + k).hidden = k !== t; });
+    ['stmt', 'ours', 'ven', 'ltr', 'chk'].forEach(k => { $('pane-' + k).hidden = k !== t; });
   }
   document.querySelector('.tabs').addEventListener('click', e => { const b = e.target.closest('[data-tab]'); if (b) showTab(b.dataset.tab); });
   $('qOurs').addEventListener('input', renderOurs); $('openOurs').addEventListener('change', renderOurs);
@@ -376,6 +490,9 @@
     const k = el.dataset.rem, txt = el.textContent.trim();
     const auto = k.startsWith('S|') ? E.sapRemark(st.result.S.find(x => sKey(x) === k)) : E.venRemark(st.result.V.find(x => x.uid === k.slice(2)) || {});
     if (txt && txt !== auto) { st.rem[k] = txt; el.classList.add('edited'); } else { delete st.rem[k]; el.classList.remove('edited'); el.textContent = auto; }
+    // remember it for this vendor's next reco
+    const line = k.startsWith('S|') ? st.result.S.find(x => sKey(x) === k) : st.result.V.find(x => x.uid === k.slice(2));
+    if (line) { const sk = k.startsWith('S|') ? stableS(line) : stableV(line); memEdit(m => { m.rem = m.rem || {}; if (k in st.rem) m.rem[sk] = st.rem[k]; else delete m.rem[sk]; }); }
   });
   const findLine = uid => { for (const v of st.ven) { const i = v.parsed.lines.findIndex(l => l.uid === uid); if (i >= 0) return [v, i]; } return [null, -1]; };
   $('venTbl').addEventListener('change', e => {
@@ -384,7 +501,7 @@
     const l = v.parsed.lines[i], val = e.target.value;
     if (f === 'date') { const d = E.parseDate(val); if (d != null) l.date = d; else e.target.value = fd(l.date); }
     else if (f === 'dr' || f === 'cr') l[f] = Math.abs(E.parseAmount(val) || 0);
-    else if (f === 'kindSet') l.kindSet = val || undefined;
+    else if (f === 'kindSet') { l.kindSet = val || undefined; memEdit(m => { m.kind = m.kind || {}; if (val) m.kind[stableV(l)] = val; else delete m.kind[stableV(l)]; }); }
     else l[f] = val;
     renderLists(); dirty();
   });
@@ -433,29 +550,33 @@
   function flash(t) { busy(t); }
 
   /* ---------- Excel ---------- */
-  async function exportExcel() {
-    const r = st.result, s = E.statement(r), asPer = allocations(r);
-    const vName = vendorName(), cName = companyName(), asOn = fd(asOnDay());
-    const NUM = '#,##0.00;[Red]-#,##0.00', DATE = 'dd.mm.yyyy';
-    const dt = n => (n == null ? null : new Date(n * 864e5));
-    const wb = new ExcelJS.Workbook();
-    wb.creator = 'Vendor Reco';
-    const bold = { bold: true };
+  const NUM = '#,##0.00;[Red]-#,##0.00', DATE = 'dd.mm.yyyy';
+  const dt = n => (n == null ? null : new Date(n * 864e5));
+  const bold = { bold: true };
+  const sheetName = (t, used) => { let b = String(t).replace(/[\[\]:*?\/\\]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 28) || 'Sheet', n = b, i = 2; while (used.has(n.toLowerCase())) n = b.slice(0, 25) + ' ' + i++; used.add(n.toLowerCase()); return n; };
 
-    // Summary
-    const ws = wb.addWorksheet('Summary', { views: [{ showGridLines: false }] });
-    ws.columns = [{ width: 3 }, { width: 12 }, { width: 62 }, { width: 22 }, { width: 18 }, { width: 18 }];
+  // the Summary sheet in the user's own layout; ctx = { r, vName, cName, asOn, account, derived, since }
+  function addSummarySheet(wb, name, ctx) {
+    const r = ctx.r, s = E.statement(r), vName = ctx.vName, cName = ctx.cName, asOn = ctx.asOn;
+    const ws = wb.addWorksheet(name, { views: [{ showGridLines: false }] });
+    ws.columns = [{ width: 3 }, { width: 12 }, { width: 62 }, { width: 22 }, { width: 18 }, { width: 18 }, { width: 9 }];
     ws.getCell('B2').value = 'Vendor Ledger Reconciliation As on ' + asOn; ws.getCell('B2').font = { bold: true, size: 14 };
-    const acct = st.sapRes.account ? ' (Vendor code ' + st.sapRes.account + ')' : '';
+    const acct = ctx.account ? ' (Vendor code ' + ctx.account + ')' : '';
     ws.getCell('B3').value = vName + acct + '  vs  ' + cName;
     let row = 5;
-    ws.getCell('C' + row).value = 'Closing Balance As per ' + vName + derivedNote(); ws.getCell('D' + row).value = vSide(r.vendorBal); ws.getCell('F' + row).value = r.vendorBal;
+    ws.getCell('G' + (row - 1)).value = 'Days'; ws.getCell('G' + (row - 1)).font = { bold: true, color: { argb: 'FF666666' } };
+    ws.getCell('C' + row).value = 'Closing Balance As per ' + vName + (ctx.derived ? ' (balancing figure: invoices less payments received)' : ''); ws.getCell('D' + row).value = vSide(r.vendorBal); ws.getCell('F' + row).value = r.vendorBal;
     ws.getRow(row).font = bold;
     const startRow = row;
     const block = (title, items) => {
       row += 2; ws.getCell('C' + row).value = title; ws.getCell('C' + row).font = bold;
       const first = row + 1;
-      for (const it of items) { row++; ws.getCell('B' + row).value = dt(it.date); ws.getCell('C' + row).value = it.label; ws.getCell('D' + row).value = it.ref || null; ws.getCell('E' + row).value = it.amount; }
+      for (const it of items) {
+        row++; ws.getCell('B' + row).value = dt(it.date); ws.getCell('D' + row).value = it.ref || null; ws.getCell('E' + row).value = it.amount;
+        const since = ctx.since && ctx.since[itemKey(it)];
+        ws.getCell('C' + row).value = it.label + (since != null && r.refDay != null && since < r.refDay ? ' (b/f from reco as on ' + fd(since) + ')' : '');
+        if (it.age != null) ws.getCell('G' + row).value = it.age;
+      }
       if (!items.length) { row++; ws.getCell('C' + row).value = 'Nil'; }
       row++;
       const tot = row;
@@ -478,6 +599,39 @@
     row += 2;
     ws.getCell('C' + row).value = 'Signs: vendor balance Dr (+) = amount we owe as per the vendor. "Add" raises and "Less" lowers it to arrive at our books.';
     ws.getCell('C' + row).font = { italic: true, color: { argb: 'FF666666' } };
+    return ws;
+  }
+
+  // open items by age: bucket totals, then every item
+  function addAgeingSheet(wb, name, list) {
+    const wa = wb.addWorksheet(name);
+    wa.columns = [{ width: 30 }, { width: 62 }, { width: 22 }, { width: 12 }, { width: 16 }, { width: 8 }, { width: 9 }, { width: 14 }, { width: 14 }];
+    wa.addRow(['Age', 'Items', 'Add ₹', 'Less ₹']).font = bold;
+    const b = BUCKETS.map(n => ({ n, c: 0, add: 0, less: 0 }));
+    list.forEach(x => { const o = b[BUCKETS.indexOf(bucket(x.age))]; o.c++; if (x.effect > 0) o.add = r2(o.add + x.amount); else o.less = r2(o.less + x.amount); });
+    b.filter(o => o.c).forEach(o => { const rw = wa.addRow([o.n, o.c, o.add, o.less]); rw.getCell(3).numFmt = NUM; rw.getCell(4).numFmt = NUM; });
+    wa.addRow([]);
+    wa.addRow(['Vendor', 'Particulars', 'Reference', 'Date', 'Amount', 'Add/Less', 'Days', 'Age', 'Open since']).font = bold;
+    list.forEach(x => { const rw = wa.addRow([x.vendor || null, x.label, x.ref || null, dt(x.date), x.amount, x.effect > 0 ? 'Add' : 'Less', x.age, bucket(x.age), x.since != null ? dt(x.since) : null]); rw.getCell(4).numFmt = DATE; rw.getCell(5).numFmt = NUM; rw.getCell(9).numFmt = DATE; });
+    return wa;
+  }
+
+  async function saveWorkbook(wb, fileName) {
+    const buf = await wb.xlsx.writeBuffer();
+    const blob = new Blob([buf], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = fileName.replace(/[\\/:*?"<>|]+/g, ' ').trim() + '.xlsx';
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+  }
+
+  async function exportExcel() {
+    const r = st.result, s = E.statement(r), asPer = allocations(r);
+    const vName = vendorName(), cName = companyName(), asOn = fd(asOnDay());
+    const wb = new ExcelJS.Workbook();
+    wb.creator = 'Vendor Reco';
+    addSummarySheet(wb, 'Summary', { r, vName, cName, asOn, account: st.sapRes.account, derived: !!derivedNote(), since: st.since });
 
     // Ledger
     const wl = wb.addWorksheet(asOn ? 'Ledger As on ' + asOn : 'Ledger',{ views: [{ state: 'frozen', ySplit: 1 }] });
@@ -537,19 +691,178 @@
     }
     wc.getColumn(3).numFmt = NUM; wc.eachRow(x => { if (!(x.getCell(4).value instanceof Date)) x.getCell(4).numFmt = NUM; });
 
-    const buf = await wb.xlsx.writeBuffer();
-    const blob = new Blob([buf], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    a.download = (vName + ' As on ' + asOn).replace(/[\\/:*?"<>|]+/g, ' ').trim() + '.xlsx';
-    document.body.appendChild(a); a.click(); a.remove();
-    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+    // Ageing of open items, and the confirmation letter
+    addAgeingSheet(wb, 'Ageing', s.add.concat(s.less).map(x => ({ ...x, since: st.since && st.since[itemKey(x)] })));
+    const wt = wb.addWorksheet('Confirmation Letter', { views: [{ showGridLines: false }] });
+    wt.getColumn(1).width = 120;
+    ($('letterTxt').value || letterText()).split('\n').forEach(t => { wt.addRow([t]); });
+
+    await saveWorkbook(wb, vName + ' As on ' + asOn);
   }
   $('xlsBtn').addEventListener('click', async () => {
     $('xlsBtn').disabled = true;
     try { await exportExcel(); } catch (e) { busy('Excel export failed: ' + e.message); }
     $('xlsBtn').disabled = false;
   });
+
+  /* ---------- bulk reco: one FBL1N with many vendors + many statements ---------- */
+  const bk = { sap: [], accts: new Map(), ven: [], results: [] };
+  const bbusy = t => { $('bulkBusy').textContent = t || ''; };
+  $('bulkBtn').addEventListener('click', () => {
+    const show = $('bulk').hidden;
+    $('bulk').hidden = !show; $('bulkBtn').setAttribute('aria-expanded', String(show));
+    if (show) $('bulk').scrollIntoView({ block: 'start' });
+  });
+
+  // split all SAP lines by vendor account; a line without an account (e.g. an opening row) joins the next account below it
+  function splitAccounts() {
+    bk.accts = new Map();
+    const all = bk.sap.flatMap(p => p.entries.map(e => ({ ...e, file: p.file })));
+    for (let i = 0; i < all.length; i++) {
+      let a = all[i].account;
+      if (!a) { const nx = all.slice(i + 1).find(x => x.account); const pv = all.slice(0, i).reverse().find(x => x.account); a = (nx || pv || {}).account || '(no account)'; }
+      if (!bk.accts.has(a)) bk.accts.set(a, { account: a, name: '', entries: [] });
+      const g = bk.accts.get(a);
+      g.entries.push(all[i]);
+      if (!g.name && all[i].name) g.name = all[i].name;
+    }
+  }
+  const STOP = new Set(['pvt', 'private', 'ltd', 'limited', 'the', 'and', 'co', 'company', 'india', 'llp', 'm/s', 'ms', 'enterprises', 'industries', 'traders', 'ledger', 'account', 'statement', 'cp', 'milk', 'food', 'foods', 'products', 'as', 'on', 'of', 'pdf', 'xlsx', 'xls']);
+  const words = t => new Set(String(t || '').toLowerCase().replace(/\.[a-z]{3,4}$/, '').split(/[^a-z0-9]+/).filter(w => w.length > 2 && !STOP.has(w) && !/^\d+$/.test(w)));
+  function guessAccount(src) {
+    const accts = [...bk.accts.values()];
+    const hay = src.name + ' ' + (src.parsed.title || '');
+    const byNo = accts.find(a => a.account.length >= 4 && hay.includes(a.account));
+    if (byNo) return [byNo.account, 'account no. in file name'];
+    const w = words(hay);
+    let best = null, bs = 0;
+    for (const a of accts) { if (!a.name) continue; const aw = words(a.name); let hit = 0; aw.forEach(x => { if (w.has(x)) hit++; }); const sc = aw.size ? hit / aw.size : 0; if (sc > bs) { bs = sc; best = a; } }
+    if (best && bs >= 0.5) return [best.account, 'vendor name'];
+    // common amounts between the statement and each account's lines
+    const vAmts = new Set(src.parsed.lines.filter(l => l.kind !== 'opening').map(l => Math.round(Math.abs((l.dr || 0) - (l.cr || 0)))).filter(x => x > 0));
+    const sc = accts.map(a => [a, a.entries.reduce((n, e) => n + (vAmts.has(Math.round(Math.abs(e.amt))) ? 1 : 0), 0)]).sort((x, y) => y[1] - x[1]);
+    if (sc[0] && sc[0][1] >= 2 && (!sc[1] || sc[0][1] > sc[1][1])) return [sc[0][0].account, sc[0][1] + ' amounts in common'];
+    return ['', 'not found'];
+  }
+  // another statement of the same vendor (other plant) goes to the account its twin was paired with
+  function pairTwins() {
+    const t = v => cleanTitle(v.src.parsed.title || '').toLowerCase();
+    for (const v of bk.ven) {
+      if (v.acct || !t(v)) continue;
+      const twin = bk.ven.find(x => x !== v && x.acct && t(x) === t(v));
+      if (twin) { v.acct = twin.acct; v.how = 'same vendor as ' + twin.src.name; }
+    }
+  }
+  function bulkVendorName(src, acct) {
+    const a = bk.accts.get(acct);
+    return (src.parsed.title && cleanTitle(src.parsed.title)) || (a && a.name) || src.name.replace(/\.[^.]+$/, '');
+  }
+  function renderBulkMap() {
+    $('bulkSapList').innerHTML = bk.sap.map(p => `<li><span class="nm">${esc(p.file)}</span><span class="meta"><span class="ok">${p.entries.length} lines</span></span></li>`).join('') +
+      (bk.accts.size ? `<li><span class="nm">${bk.accts.size} vendor accounts found</span></li>` : '');
+    const opts = sel => `<option value="">- not paired -</option>` + [...bk.accts.values()].map(a => `<option value="${esc(a.account)}" ${a.account === sel ? 'selected' : ''}>${esc(a.account)}${a.name ? ' ' + esc(a.name) : ''} (${a.entries.length})</option>`).join('');
+    $('bulkMap').innerHTML = bk.ven.length ? `<thead><tr><th>Statement</th><th>Lines</th><th>Vendor name</th><th>SAP account</th><th>Paired by</th><th></th></tr></thead><tbody>` +
+      bk.ven.map((v, i) => `<tr><td>${esc(v.src.name)}</td><td class="n">${v.src.parsed.lines.length}</td><td><input data-bk-name="${i}" value="${esc(v.vName)}" aria-label="Vendor name"></td>
+        <td><select data-bk-acct="${i}" aria-label="SAP account">${opts(v.acct)}</select></td><td>${esc(v.how)}</td><td><button class="x" type="button" data-bk-del="${i}" aria-label="Remove">×</button></td></tr>`).join('') + '</tbody>' : '';
+    $('bulkRun').disabled = !(bk.accts.size && bk.ven.some(v => v.acct));
+  }
+  async function bulkAddSap(files) {
+    for (const f of files) {
+      bbusy('Reading ' + f.name + ' ...');
+      try {
+        const sheets = await readSheets(f);
+        const best = sheets.map(s => E.parseSapRows(s.rows, f.name)).sort((a, b) => b.entries.length - a.entries.length)[0];
+        if (!best || !best.entries.length) { bbusy('No SAP line items in ' + f.name); continue; }
+        bk.sap.push(best);
+      } catch (e) { bbusy('Could not read ' + f.name + ': ' + e.message); }
+    }
+    splitAccounts();
+    bk.ven.forEach(v => { if (!v.manual) { const [a, h] = guessAccount(v.src); v.acct = a; v.how = h; if (!v.nameEdited) v.vName = bulkVendorName(v.src, a); } });
+    pairTwins();
+    bbusy(''); renderBulkMap();
+  }
+  async function bulkAddVen(files) {
+    for (const f of files) {
+      bbusy('Reading ' + f.name + ' ...');
+      try {
+        const src = await readVenFile(f);
+        const [a, h] = bk.accts.size ? guessAccount(src) : ['', 'add the SAP file'];
+        bk.ven.push({ src, acct: a, how: h, vName: bulkVendorName(src, a) });
+      } catch (e) { bbusy('Could not read ' + f.name + ': ' + e.message); }
+    }
+    pairTwins();
+    bbusy(''); renderBulkMap();
+  }
+  dropzone($('bulkSapDrop'), $('bulkSapFile'), bulkAddSap);
+  dropzone($('bulkVenDrop'), $('bulkVenFile'), bulkAddVen);
+  $('bulkMap').addEventListener('change', e => {
+    const a = e.target.closest('[data-bk-acct]'), n = e.target.closest('[data-bk-name]');
+    if (a) { const v = bk.ven[+a.dataset.bkAcct]; v.acct = a.value; v.how = 'chosen by you'; v.manual = true; if (!v.nameEdited) v.vName = bulkVendorName(v.src, v.acct); renderBulkMap(); }
+    if (n) { const v = bk.ven[+n.dataset.bkName]; v.vName = n.value; v.nameEdited = true; }
+  });
+  $('bulkMap').addEventListener('click', e => { const d = e.target.closest('[data-bk-del]'); if (d) { bk.ven.splice(+d.dataset.bkDel, 1); renderBulkMap(); } });
+
+  function bulkGroups() {
+    const g = new Map();
+    for (const v of bk.ven) { if (!v.acct) continue; if (!g.has(v.acct)) g.set(v.acct, []); g.get(v.acct).push(v); }
+    return g;
+  }
+  $('bulkRun').addEventListener('click', () => {
+    saveSettings();
+    const asOn = $('asOn').value ? E.parseDate($('asOn').value) : null;
+    const opt = { tol: Math.max(0, +$('tol').value || 0), windowDays: Math.max(1, +$('win').value || 45), asOn };
+    bk.results = [];
+    for (const [acct, vs] of bulkGroups()) {
+      const a = bk.accts.get(acct);
+      const sapPart = { file: 'Account ' + acct, entries: a.entries, warnings: [], account: acct };
+      const vens = vs.map(v => E.finishVendor(v.src.parsed));
+      try {
+        const r = E.reconcile(E.mergeSap([sapPart]), vens, opt);
+        bk.results.push({ acct, name: vs[0].vName, vs, sapPart, r, derived: vens.some(x => x.format === 'invpay') });
+      } catch (e) { bk.results.push({ acct, name: vs[0].vName, vs, error: e.message }); }
+    }
+    const paired = new Set(bk.results.map(x => x.acct));
+    const unpaired = [...bk.accts.keys()].filter(k => !paired.has(k)).length;
+    $('bulkRes').innerHTML = `<thead><tr><th>Vendor</th><th>Account</th><th class="n">Balance per vendor</th><th class="n">Balance per SAP</th><th class="n">Difference</th><th class="n">Items</th><th class="n">Over 90 days</th><th></th></tr></thead><tbody>` +
+      bk.results.map((x, i) => {
+        if (x.error) return `<tr><td>${esc(x.name)}</td><td>${esc(x.acct)}</td><td colspan="6" class="bad">${esc(x.error)}</td></tr>`;
+        const s = E.statement(x.r), items = s.add.concat(s.less), diff = r2(x.r.vendorBal - x.r.ourBalVendorSense);
+        return `<tr><td>${esc(x.name)}</td><td>${esc(x.acct)}</td><td class="n">${inr(x.r.vendorBal)}</td><td class="n">${inr(x.r.ourBalVendorSense)}</td>
+          <td class="n ${Math.abs(diff) < 0.01 ? 'ok' : ''}">${inr(diff)}</td><td class="n">${items.length}</td><td class="n">${items.filter(t => t.age != null && t.age > 90).length}</td>
+          <td><button class="btn small" type="button" data-bk-open="${i}">Open</button></td></tr>`;
+      }).join('') + `</tbody>`;
+    bbusy(bk.results.length + ' vendor(s) reconciled.' + (unpaired ? ' ' + unpaired + ' SAP account(s) have no statement.' : ''));
+    $('bulkXls').disabled = !bk.results.length;
+  });
+  // open one vendor of the bulk run in the main screen, with all its tabs
+  $('bulkRes').addEventListener('click', e => {
+    const b = e.target.closest('[data-bk-open]'); if (!b) return;
+    const x = bk.results[+b.dataset.bkOpen];
+    st.sap = [{ name: 'Account ' + x.acct + ' (bulk)', sheets: [{ name: 'bulk', n: x.sapPart.entries.length, rows: [] }], on: new Set(['bulk']), parsed: [x.sapPart] }];
+    st.ven = x.vs.map(v => v.src);
+    st.rem = {};
+    $('vName').value = x.name;
+    renderLists(); run();
+  });
+  $('bulkXls').addEventListener('click', async () => {
+    $('bulkXls').disabled = true;
+    try {
+      const wb = new ExcelJS.Workbook(); wb.creator = 'Vendor Reco';
+      const used = new Set(['bulk summary', 'all open items']);
+      const wsum = wb.addWorksheet('Bulk Summary', { views: [{ state: 'frozen', ySplit: 1 }] });
+      wsum.columns = [{ width: 40 }, { width: 14 }, { width: 18 }, { width: 18 }, { width: 16 }, { width: 8 }, { width: 10 }, { width: 30 }];
+      wsum.addRow(['Vendor', 'Account', 'Balance per vendor', 'Balance per SAP', 'Difference', 'Items', 'Over 90 days', 'Sheet']).font = bold;
+      const ok = bk.results.filter(x => !x.error).map(x => { const s = E.statement(x.r); return { x, items: s.add.concat(s.less), sheet: sheetName(x.name, used) }; });
+      for (const { x, items, sheet } of ok) wsum.addRow([x.name, x.acct, x.r.vendorBal, x.r.ourBalVendorSense, r2(x.r.vendorBal - x.r.ourBalVendorSense), items.length, items.filter(t => t.age != null && t.age > 90).length, sheet]);
+      [3, 4, 5].forEach(c => { wsum.getColumn(c).numFmt = NUM; });
+      addAgeingSheet(wb, 'All Open Items', ok.flatMap(({ x, items }) => items.map(t => ({ ...t, vendor: x.name }))));
+      for (const { x, sheet } of ok) addSummarySheet(wb, sheet, { r: x.r, vName: x.name, cName: companyName(), asOn: fd($('asOn').value ? E.parseDate($('asOn').value) : x.r.refDay), account: x.acct, derived: x.derived });
+      const lastDay = ok.reduce((mx, { x }) => (x.r.refDay != null && (mx == null || x.r.refDay > mx) ? x.r.refDay : mx), null);
+      await saveWorkbook(wb, 'Bulk Vendor Reco As on ' + fd(($('asOn').value && E.parseDate($('asOn').value)) || lastDay || asOnToday()));
+    } catch (e) { bbusy('Excel export failed: ' + e.message); }
+    $('bulkXls').disabled = false;
+  });
+  function asOnToday() { const t = new Date(); return E.dayNum(t.getFullYear(), t.getMonth(), t.getDate()); }
 
   /* ---------- install as Chrome app ---------- */
   let deferred = null, installed = false;

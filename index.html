@@ -95,6 +95,11 @@ dialog::backdrop{background:#000a}
 dialog textarea{width:100%;min-height:220px;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:10px;font:14px/1.4 ui-monospace,Consolas,monospace}
 dialog .acts{display:flex;gap:10px;justify-content:flex-end;margin-top:12px;flex-wrap:wrap}
 .help{color:var(--mute);font-size:14px;margin:6px 0 0}
+.letter{width:100%;min-height:480px;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px;font:14px/1.5 ui-monospace,Consolas,monospace;color:var(--ink)}
+.bulk{margin-top:16px}
+.bulk .steps{margin-bottom:12px}
+.bulk select,.bulk input:not([type=file]){background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:4px 6px;font-size:14px;max-width:100%}
+.acts-row{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin:12px 0}
 .busy{color:var(--sun);font-size:14px;margin-top:8px;min-height:1.4em}
 .empty{margin-top:22px;color:var(--mute);border:1px solid var(--line);border-radius:16px;padding:22px;display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr))}
 .empty h3{color:var(--ink);font-size:17px;margin-bottom:4px}
@@ -107,6 +112,7 @@ dialog .acts{display:flex;gap:10px;justify-content:flex-end;margin-top:12px;flex
   <svg class="logo" viewBox="0 0 64 64" aria-hidden="true"><rect width="64" height="64" rx="14" fill="#3b4fd8"/><path d="M14 20h22M14 30h16M14 40h22" stroke="#eef1ff" stroke-width="5" stroke-linecap="round"/><path d="M38 36l6 7 11-15" fill="none" stroke="#f7e463" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/></svg>
   <div><h1>Vendor Reco</h1><p>SAP vendor ledger vs vendor's statement</p></div>
   <div class="grow"></div>
+  <button class="btn small" id="bulkBtn" type="button" aria-expanded="false" aria-controls="bulk">Bulk reco</button>
   <button class="btn small" id="newBtn" type="button">New reco</button>
   <button class="btn small primary" id="installBtn" type="button">Install app</button>
 </header>
@@ -147,8 +153,31 @@ dialog .acts{display:flex;gap:10px;justify-content:flex-end;margin-top:12px;flex
     </div>
   </section>
 
+  <section class="card bulk" id="bulk" hidden aria-label="Bulk reco">
+    <h2><span class="num">B</span>Bulk reco: many vendors at once</h2>
+    <div class="steps">
+      <div>
+        <label class="drop" id="bulkSapDrop">
+          <input type="file" id="bulkSapFile" accept=".xlsx,.xls,.xlsm,.csv" multiple>
+          <b>Drop the SAP FBL1N with all the vendors</b><br>one export with many vendor accounts
+        </label>
+        <ul class="files" id="bulkSapList"></ul>
+      </div>
+      <div>
+        <label class="drop" id="bulkVenDrop">
+          <input type="file" id="bulkVenFile" accept=".pdf,.xlsx,.xls,.xlsm,.csv" multiple>
+          <b>Drop all the vendors' statements</b><br>PDF or Excel, one or more per vendor
+        </label>
+        <p class="help">Each statement is paired with an SAP account by the account number in its file name, then by vendor name, then by matching amounts. Change the pairing below if needed.</p>
+      </div>
+    </div>
+    <div class="scroll"><table id="bulkMap" class="stack"></table></div>
+    <div class="acts-row"><button class="btn primary" id="bulkRun" type="button" disabled>Reconcile all</button><button class="btn" id="bulkXls" type="button" disabled>Download all (Excel)</button><span class="busy" id="bulkBusy" role="status" aria-live="polite"></span></div>
+    <div class="scroll"><table id="bulkRes" class="stack"></table></div>
+  </section>
+
   <section class="empty" id="empty">
-    <div><h3>How it matches</h3><p>Invoice and note numbers first, then amounts (exact, rounding, or net of TDS) on the nearest date, then split and combined payments, then the vendor's TDS journals.</p></div>
+    <div><h3>How it matches</h3><p>Invoice numbers (also with prefix / year dropped), PO and UTR numbers, then amounts (exact, rounding, net of TDS, TCS or GST) on the nearest date, then split and combined payments. Reversals and SAP clearing entries net off.</p></div>
     <div><h3>What you get</h3><p>The Add / Less statement from the vendor's balance to ours, every SAP line with "As per Vendor", "Diff." and a remark, and an Excel file in the same layout.</p></div>
     <div><h3>Stays on this computer</h3><p>Files are read inside Chrome. Nothing is uploaded anywhere.</p></div>
   </section>
@@ -164,6 +193,7 @@ dialog .acts{display:flex;gap:10px;justify-content:flex-end;margin-top:12px;flex
       <button role="tab" aria-selected="true" data-tab="stmt" id="tab-stmt">Statement</button>
       <button role="tab" aria-selected="false" data-tab="ours" id="tab-ours">Our books</button>
       <button role="tab" aria-selected="false" data-tab="ven" id="tab-ven">Vendor lines</button>
+      <button role="tab" aria-selected="false" data-tab="ltr" id="tab-ltr">Letter</button>
       <button role="tab" aria-selected="false" data-tab="chk" id="tab-chk">Checks</button>
     </div>
     <div class="pane" id="pane-stmt"><div class="scroll stmt"><table class="stack" id="stmtTbl"></table></div></div>
@@ -175,6 +205,11 @@ dialog .acts{display:flex;gap:10px;justify-content:flex-end;margin-top:12px;flex
       <div class="filters"><input type="search" id="qVen" placeholder="Search voucher, particulars"><label><input type="checkbox" id="openVen"> Open items only</label>
         <button class="btn small" id="addLine" type="button">Add line</button><button class="btn small" id="pasteBtn" type="button">Paste from Excel</button><span>Fix a mis-read line here, then reconcile again.</span></div>
       <div class="scroll"><table class="vl" id="venTbl"></table></div>
+    </div>
+    <div class="pane" id="pane-ltr" hidden>
+      <div class="filters"><span>Balance confirmation letter for the vendor, built from the reconciling items. Edit it here before sending.</span>
+        <button class="btn small" id="copyLetter" type="button">Copy letter</button><button class="btn small" id="mailLetter" type="button">Open in email</button></div>
+      <textarea id="letterTxt" class="letter" aria-label="Balance confirmation letter"></textarea>
     </div>
     <div class="pane" id="pane-chk" hidden><div id="checks"></div></div>
   </section>

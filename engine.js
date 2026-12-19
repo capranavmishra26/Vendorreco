@@ -69,9 +69,35 @@
     return /\d/.test(k) && k.replace(/\|/g, '').length >= 3 ? k : '';
   }
 
+  // last serial number in a reference, ignoring the financial year: "26-27/UP/072" and "UP072" both give "72"
+  function tailNum(s) {
+    if (s == null) return '';
+    const t = String(s).toUpperCase().replace(/\b(19|20)?\d{2}\s*[-\/]\s*(19|20)?\d{2}\b/g, ' ');
+    const runs = t.match(/\d+/g);
+    if (!runs) return '';
+    const n = String(+runs[runs.length - 1]);
+    return n.length >= 2 && n.length <= 8 ? n : '';
+  }
+  // numbers that tie two entries together whatever else differs: PO numbers, UTR / cheque / transaction numbers
+  function idTokens(s) {
+    const out = new Set();
+    if (s == null) return out;
+    const t = String(s).toUpperCase();
+    let m;
+    const po = /(?:P\.?O\.?[\s_\-:.#\/]*(?:NO\.?)?[\s_\-:.#\/]*)?\b(4[45]\d{8})\b/g;
+    while ((m = po.exec(t))) out.add('PO:' + m[1]);
+    for (const w of t.match(/[A-Z0-9]{6,}/g) || []) {
+      if (/^4[45]\d{8}$/.test(w)) continue;
+      const x = w.replace(/^0+/, '');
+      if ((x.match(/\d/g) || []).length >= 6 && !/^(19|20)\d{6}$/.test(x)) out.add('ID:' + x);
+    }
+    return out;
+  }
+
   /* ---------- SAP vendor line items (FBL1N export) ---------- */
   const SAP_COLS = [
-    ['account', /^account$|^vendor$|^supplier$/],
+    ['account', /^account$|^vendor$|^supplier$|^vendor (code|no\.?|number)$/],
+    ['name', /^name( 1)?$|^vendor name|^supplier name|^name of|^account name/],
     ['docNo', /document ?(number|no)|^doc\.? ?no/],
     ['docType', /document ?type|^doc\.? ?type|^type$/],
     ['docDate', /document ?date|^doc\.? ?date/],
@@ -124,7 +150,7 @@
       const wht = Math.abs(parseAmount(g(r, 'wht')) || 0);
       const sgl = String(g(r, 'sgl') ?? '').trim().toUpperCase();
       const e = {
-        id: 'S' + (++n), src: 'sap', row: i + 1, account: acct, docNo, docType, docDate, postDate, sgl,
+        id: 'S' + (++n), src: 'sap', row: i + 1, account: acct, name: String(g(r, 'name') ?? '').trim(), docNo, docType, docDate, postDate, sgl,
         amt: r2(amt), wht: r2(wht), clearing: String(g(r, 'clearing') ?? '').trim(), text, ref, assign: String(g(r, 'assign') ?? '').trim()
       };
       e.date = e.docDate ?? e.postDate;
@@ -650,6 +676,26 @@
     // difference equal to a standard TDS rate on the vendor's gross figure (194Q 0.1%, 194C 1%/2%, 194J 2%/10% ...)
     const TDS_RATES = [0.001, 0.01, 0.02, 0.05, 0.1];
     const rateFit = (res, gross) => Math.abs(res) >= 1 && TDS_RATES.some(p => Math.abs(Math.abs(res) - p * Math.abs(gross)) <= 1.01);
+    // difference = GST on one side only (base value vs value incl. GST): |res| = rate x the smaller figure
+    const GST_RATES = [0.05, 0.12, 0.18, 0.28];
+    const gstRate = (res, a, b) => { if (Math.abs(res) < 1) return 0; const sm = Math.min(Math.abs(a), Math.abs(b)); return GST_RATES.find(p => Math.abs(Math.abs(res) - p * sm) <= 1.01) || 0; };
+    // TCS u/s 206C charged by the vendor on top of the invoice (0.1%, earlier 0.075%) and not booked by us
+    const tcsHintAll = V.some(l => /\btcs\b|206\s*c/i.test(l.part + ' ' + l.vtype + ' ' + l.vch));
+    const tcsFit = (e, l) => {
+      const res = e.amt + l.v;
+      if (e.wht > 0 || res < 1 || l.v <= 0 || NATURE[e.kind] !== 'inv') return false;
+      if (![0.001, 0.00075].some(p => Math.abs(res - p * Math.abs(e.amt)) <= 1.01)) return false;
+      return tcsHintAll || /\btcs\b|206\s*c/i.test(l.part + ' ' + l.vtype);
+    };
+    const anyFit = (e, l) => { const res = e.amt + l.v; return fits(res, e.wht) >= 0 || tcsFit(e, l) || rateFit(res, l.v) || gstRate(res, e.amt, l.v) > 0; };
+    const setType = (m) => {
+      if (m.type !== 'amtdiff' || m.s.length !== 1 || m.v.length !== 1) return m;
+      const e = m.s[0], l = m.v[0];
+      if (tcsFit(e, l)) m.type = 'tcs';
+      else if (gstRate(m.res, e.amt, l.v)) { m.type = 'gst'; m.gst = gstRate(m.res, e.amt, l.v); }
+      else if (rateFit(m.res, l.v) && NATURE[e.kind] === VNATURE[l.kind] && m.res > 0) m.type = 'tds';
+      return m;
+    };
 
     // 0. opening balances
     const so = S.filter(e => e.kind === 'opening'), vo = V.filter(l => l.kind === 'opening');
@@ -687,6 +733,68 @@
       }
     }
 
+    // 1b. same serial number once prefixes / financial year are dropped ("26-27/UP/072" = "UP072"), if the amounts agree
+    {
+      const cand = [];
+      for (const e of free(S)) {
+        if (e.kind === 'payment' || e.kind === 'opening') continue;
+        const ts = new Set([tailNum(e.ref), tailNum(e.assign)].filter(Boolean));
+        if (!ts.size) continue;
+        for (const l of free(V)) {
+          if (l.kind === 'payment' || l.kind === 'tds' || l.kind === 'opening' || Math.sign(l.v) === Math.sign(e.amt)) continue;
+          const tl = tailNum(l.vch) || tailNum(l.part);
+          if (!tl || !ts.has(tl) || !anyFit(e, l)) continue;
+          const d = dd(e, l);
+          if (d <= 200) cand.push([fits(e.amt + l.v, e.wht) >= 0 ? 0 : 1, d, e, l]);
+        }
+      }
+      cand.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+      for (const [, , e, l] of cand) if (!e.m && !l.m) addMatch([e], [l], 'ref-number');
+    }
+
+    // 1c. reversals: an entry and its exact reversal on the same side cancel out (same reference, or marked reversal / cancelled)
+    {
+      const REV = /revers|cancel|\brev\b|\bwrong(ly)?\b|rectif/i;
+      for (const a of free(S)) {
+        if (a.m || a.kind === 'opening') continue;
+        const ka = refKey(a.ref);
+        const b = free(S).find(x => x !== a && !x.m && x.kind !== 'opening' && (x.file || '') === (a.file || '') && Math.abs(x.amt + a.amt) < 0.005 &&
+          ((ka && refKey(x.ref) === ka && x.docType === a.docType && a.kind !== 'payment' && x.kind !== 'payment') || REV.test(a.text + ' ' + x.text)));
+        if (b) addMatch([a, b], [], 'reversal');
+      }
+      for (const a of free(V)) {
+        if (a.m || a.kind === 'opening') continue;
+        const ka = refKey(a.vch);
+        const b = free(V).find(x => x !== a && !x.m && x.kind !== 'opening' && Math.abs(x.v + a.v) < 0.005 &&
+          ((ka && refKey(x.vch) === ka && a.kind !== 'payment' && x.kind !== 'payment') || REV.test(a.part + ' ' + a.vtype + ' ' + x.part + ' ' + x.vtype)) && Math.abs((a.date ?? 0) - (x.date ?? 0)) <= 120);
+        if (b) addMatch([], [a, b], 'reversal');
+      }
+    }
+
+    // 1d. a PO / UTR / cheque / transaction number found on both sides ties the entries, whatever the date gap
+    {
+      const vTok = new Map();
+      for (const l of free(V)) {
+        if (l.kind === 'opening') continue;
+        for (const t of idTokens(l.part + ' ' + l.vch)) { if (!vTok.has(t)) vTok.set(t, []); vTok.get(t).push(l); }
+      }
+      const cand = [];
+      for (const e of free(S)) {
+        if (e.kind === 'opening') continue;
+        for (const t of idTokens(e.ref + ' ' + e.text + ' ' + e.assign)) {
+          const ls = vTok.get(t) || [];
+          if (ls.length > 12) continue; // a number on every line (vendor code etc.) ties nothing
+          for (const l of ls) {
+            if (Math.sign(l.v) === Math.sign(e.amt) || !anyFit(e, l)) continue;
+            const d = dd(e, l);
+            if (d <= 200) cand.push([t.startsWith('ID:') ? 0 : 1, fits(e.amt + l.v, e.wht) >= 0 ? 0 : 1, d, e, l, t]);
+          }
+        }
+      }
+      cand.sort((a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2]);
+      for (const [, , , e, l, t] of cand) if (!e.m && !l.m) { const m = addMatch([e], [l], t.startsWith('PO:') ? 'po' : 'utr'); m.token = t.slice(3); }
+    }
+
     // 2. one-to-one by amount (exact / rounding / net of TDS), nearest date, same nature first
     const pairs = [];
     const fs = free(S).filter(e => e.kind !== 'opening'), fv = free(V).filter(l => l.kind !== 'opening');
@@ -709,11 +817,17 @@
         if (e.kind === 'opening' || l.kind === 'opening' || l.kind === 'tds') continue;
         if (Math.sign(l.v) === Math.sign(e.amt) || NATURE[e.kind] !== VNATURE[l.kind]) continue;
         const d = dd(e, l);
-        if (d > opt.windowDays || !rateFit(e.amt + l.v, l.v)) continue;
-        rp.push([d, e, l]);
+        if (d > opt.windowDays) continue;
+        const res = e.amt + l.v;
+        const kind = tcsFit(e, l) ? 'tcs' : rateFit(res, l.v) ? 'tds' : gstRate(res, e.amt, l.v) ? 'gst' : null;
+        if (kind) rp.push([kind === 'gst' ? 1 : 0, d, e, l, kind]);
       }
-      rp.sort((a, b) => a[0] - b[0]);
-      for (const [, e, l] of rp) if (!e.m && !l.m) { const m = addMatch([e], [l], 'tds-rate'); m.type = 'tds'; }
+      rp.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+      for (const [, , e, l, kind] of rp) if (!e.m && !l.m) {
+        const m = addMatch([e], [l], kind + '-rate');
+        m.type = kind;
+        if (kind === 'gst') m.gst = gstRate(m.res, e.amt, l.v);
+      }
     }
 
     // 3. grouped: one SAP document with several lines vs one vendor line, and vice versa
@@ -808,6 +922,8 @@
       m.res = r2(m.res + note.v);
       m.type = Math.abs(m.res) <= tol ? (Math.abs(m.res) < 0.005 ? 'exact' : 'round') : (m.wht > 0 && Math.abs(m.res - m.wht) <= tol ? 'tds' : 'amtdiff');
     }
+    // 4e. a remaining amount difference that is exactly TCS, GST or a TDS rate is named as such
+    matches.filter(m => m.type === 'amtdiff').forEach(setType);
 
     // 5. vendor TDS credits: tie each to a TDS residual of the same amount (remark only; totals unaffected)
     const tdsPairs = matches.filter(m => m.type === 'tds');
@@ -830,6 +946,8 @@
       if (m.type === 'opening') { if (Math.abs(m.res) > 0.005) push('OPEN', -m.res, { date: null, ref: 'Opening', text: 'Opening balance as per our books vs Vendor' }); continue; }
       if (m.type === 'tds') push('TDS', -m.res, { date: m.s[0].date, ref: m.s[0].ref, text: m.s[0].text, link: m });
       else if (m.type === 'round') push('ROUND', -m.res, { date: m.s[0].date, ref: m.s[0].ref || m.v[0].vch, link: m });
+      else if (m.type === 'tcs') push('TCS', -m.res, { date: m.v[0].date ?? m.s[0].date, ref: m.v[0].vch || m.s[0].ref, link: m });
+      else if (m.type === 'gst') push('GST', -m.res, { date: m.v[0].date ?? m.s[0].date, ref: m.v[0].vch || m.s[0].ref, text: 'GST @' + Math.round(m.gst * 100) + '% - ours ' + inr(-sumA(m.s)) + ' vs Vendor ' + inr(sumV(m.v)), link: m });
       else if (m.type === 'amtdiff') {
         // part of the gap is TDS we deducted; the rest is a genuine amount difference
         const t = m.wht > 0 && Math.sign(m.res) === 1 && m.res > m.wht ? m.wht : 0;
@@ -837,8 +955,39 @@
         push('AMT', -(m.res - t), { date: m.v[0].date ?? m.s[0].date, ref: m.v[0].vch || m.s[0].ref, text: 'ours ' + inr(-sumA(m.s) + t) + ' gross vs Vendor ' + inr(sumV(m.v)), link: m });
       }
     }
-    for (const e of S) if (!e.m) push(SCAT[e.kind] || (e.amt < 0 ? 'S_INV' : 'S_DN'), -e.amt, { date: e.date, ref: e.ref, text: e.text, docNo: e.docNo, line: e });
-    for (const l of V) if (!l.m) push(VCAT[l.kind] || (l.v > 0 ? 'V_INV' : 'V_CN'), -l.v, { date: l.date, ref: l.vch, text: l.part, line: l });
+    // the last date the vendor's statement covers (its printed period end, else its last entry)
+    let venEnd = null;
+    venList.forEach(vr => {
+      const pe = vr.period ? parseDate(String(vr.period).split(/\s+to\s+/i)[1] || '') : null;
+      const last = vr.lines.reduce((mx, l) => (l.kind !== 'opening' && l.date != null && (mx == null || l.date > mx) ? l.date : mx), null);
+      const end = pe != null && (last == null || pe >= last) ? pe : last;
+      if (end != null && (venEnd == null || end > venEnd)) venEnd = end;
+    });
+    // duplicates: the same reference and amount booked twice on one side, one copy left unmatched
+    const dk = s => { const k = String(s ?? '').toUpperCase().replace(/[^A-Z0-9]/g, ''); return k.length >= 2 && /\d/.test(k) ? k : ''; };
+    for (const e of S) if (!e.m && e.kind !== 'opening' && e.kind !== 'payment') {
+      const k = dk(e.ref);
+      const o = k && S.find(x => x !== e && x.kind === e.kind && dk(x.ref) === k && Math.abs(x.amt - e.amt) < 0.005);
+      if (o) e.dupOf = o;
+    }
+    for (const l of V) if (!l.m && l.kind !== 'opening' && l.kind !== 'payment' && l.kind !== 'tds') {
+      const k = dk(l.vch);
+      const o = k && V.find(x => x !== l && x.kind === l.kind && dk(x.vch) === k && Math.abs(x.v - l.v) < 0.005);
+      if (o) l.dupOf = o;
+    }
+    const AFTER = { payment: 'S_PAY_AFTER', invoice: 'S_INV_AFTER', dn: 'S_DN_AFTER' };
+    for (const e of S) if (!e.m) {
+      let cat = SCAT[e.kind] || (e.amt < 0 ? 'S_INV' : 'S_DN');
+      const d = e.postDate ?? e.date;
+      if (e.dupOf) cat = 'S_DUP';
+      else if (venEnd != null && d != null && d > venEnd && e.kind !== 'opening') { cat = AFTER[e.kind] || 'S_OTHER_AFTER'; e.after = true; }
+      push(cat, -e.amt, { date: e.date, ref: e.ref, text: e.text, docNo: e.docNo, line: e });
+    }
+    for (const l of V) if (!l.m) push(l.dupOf ? 'V_DUP' : VCAT[l.kind] || (l.v > 0 ? 'V_INV' : 'V_CN'), -l.v, { date: l.date, ref: l.vch, text: l.part, line: l });
+    // ageing of each reconciling item against the reco date
+    let refDay = asOn ?? venEnd;
+    if (refDay == null) S.forEach(e => { const d = e.postDate ?? e.date; if (d != null && (refDay == null || d > refDay)) refDay = d; });
+    items.forEach(it => { it.age = refDay != null && it.date != null ? Math.max(0, refDay - it.date) : null; });
 
     const ourBal = r2(S.reduce((a, e) => a + e.amt, 0));
     const vendorBal = r2(V.reduce((a, l) => a + l.v, 0));
@@ -850,7 +999,10 @@
       sapOpen: S.filter(e => !e.m).length, venOpen: V.filter(l => !l.m && !l.tdsOf).length,
       matches: matches.length, excluded
     };
-    return { S, V, matches, items, vendorBal, ourBal, ourBalVendorSense, totalEffect, unexplained: r2(vendorBal + totalEffect - ourBalVendorSense), stats, opt };
+    stats.dupS = S.filter(e => e.dupOf).length; stats.dupV = V.filter(l => l.dupOf).length;
+    stats.after = S.filter(e => e.after).length;
+    stats.reversals = matches.filter(m => m.how === 'reversal').length;
+    return { S, V, matches, items, vendorBal, ourBal, ourBalVendorSense, totalEffect, unexplained: r2(vendorBal + totalEffect - ourBalVendorSense), stats, opt, venEnd, refDay };
   }
   function sumA(a) { return a.reduce((x, e) => x + e.amt, 0); }
   function sumV(a) { return a.reduce((x, l) => x + l.v, 0); }
@@ -864,6 +1016,12 @@
     S_PAYREV: 'Payment reversal in our books not in Vendor ledger',
     S_JVDR: 'Debit entry (JV) in our books not in Vendor ledger',
     S_JVCR: 'Credit entry (JV) in our books not in Vendor ledger',
+    S_PAY_AFTER: 'Payment made by us after the date of Vendor statement',
+    S_INV_AFTER: 'Invoice booked by us after the date of Vendor statement',
+    S_DN_AFTER: 'Debit Note raised by us after the date of Vendor statement',
+    S_OTHER_AFTER: 'Entry in our books after the date of Vendor statement',
+    S_DUP: 'Possible duplicate booking in our books (same reference and amount)',
+    V_DUP: 'Possible duplicate entry in Vendor ledger (same reference and amount)',
     V_INV: 'Invoice raised by Vendor but not booked by us',
     V_DN: 'Debit Note raised by Vendor but not booked by us',
     V_REFUND: 'Payment / refund by Vendor not recorded by us',
@@ -871,11 +1029,15 @@
     V_CN: 'Credit Note issued by Vendor but not recorded by us',
     V_OURSALE: 'Purchase by Vendor from us not in this ledger (check customer account)',
     TDS: 'TDS deducted by us but not credited by Vendor',
+    TCS: 'TCS charged by Vendor but not booked by us',
+    GST: 'GST difference (amount with GST on one side, without on the other)',
     ROUND: 'Rounding differences',
     AMT: 'Difference in amount'
   };
   // categories summed into one line on the statement
-  const AGG = new Set(['TDS', 'ROUND', 'OPEN']);
+  const AGG = new Set(['TDS', 'TCS', 'ROUND', 'OPEN']);
+  const HOW_TXT = { 'ref-number': 'invoice no. ', po: 'PO ', utr: 'UTR / ref ' };
+  const howNote = m => (HOW_TXT[m.how] && m.token ? ' [' + HOW_TXT[m.how] + m.token + ']' : m.how === 'ref-number' ? ' [same invoice no.]' : '');
 
   function inr(n) {
     if (n == null || isNaN(n)) return '';
@@ -888,25 +1050,38 @@
 
   function sapRemark(e) {
     const m = e.m;
-    if (!m) return CATS[SCAT[e.kind]] || 'Not in Vendor ledger';
+    if (!m) {
+      if (e.dupOf) return 'Possible duplicate - same reference and amount as doc ' + (e.dupOf.docNo || '');
+      if (e.after) return CATS[{ payment: 'S_PAY_AFTER', invoice: 'S_INV_AFTER', dn: 'S_DN_AFTER' }[e.kind] || 'S_OTHER_AFTER'];
+      return CATS[SCAT[e.kind]] || 'Not in Vendor ledger';
+    }
     if (m.type === 'opening') {
       if (m.offset === e) return 'Settles opening balance - Vendor shows opening net of this';
       return Math.abs(m.res) > 0.005 ? 'Opening Diff' : m.offset ? 'Opening Diff - offset by ' + (m.offset.docNo || m.offset.vch || 'entry') : 'Opening matching';
     }
     if (m.how === 'internal') return 'Transfer between our accounts - nets off';
-    const multi = m.note ? ' (Vendor invoice less their note ' + (m.note.vch || '') + ' ' + inr(-m.note.v) + ')'
-      : m.s.length > 1 ? ' (part of ' + m.s.length + ' lines vs 1 vendor entry)' : m.v.length > 1 ? ' (vendor shows ' + m.v.length + ' entries)' : '';
+    if (m.how === 'reversal') { const o = m.s.find(x => x !== e); return 'Reversed - nets off with doc ' + (o ? o.docNo : ''); }
+    const multi = (m.note ? ' (Vendor invoice less their note ' + (m.note.vch || '') + ' ' + inr(-m.note.v) + ')'
+      : m.s.length > 1 ? ' (part of ' + m.s.length + ' lines vs 1 vendor entry)' : m.v.length > 1 ? ' (vendor shows ' + m.v.length + ' entries)' : '') + howNote(m);
     if (m.type === 'exact') return 'OK & Matching' + multi;
     if (m.type === 'round') return 'Matching - rounding diff ' + inr(m.res) + multi;
     if (m.type === 'tds') return 'TDS deducted by us ' + inr(Math.abs(m.res)) + (m.how === 'tds-rate' ? ' (difference = standard TDS rate)' : '') +(m.tdsLink ? ' - credited by Vendor' : ' - not credited by Vendor') + multi;
+    if (m.type === 'tcs') return 'TCS ' + inr(m.res) + ' charged by Vendor - not booked by us' + multi;
+    if (m.type === 'gst') return 'GST difference @' + Math.round(m.gst * 100) + '% - Vendor ' + inr(sumV(m.v)) + ' vs ours ' + inr(-sumA(m.s)) + multi;
     return 'Amount differs - Vendor ' + inr(sumV(m.v)) + ' vs ours ' + inr(-sumA(m.s)) + (m.wht ? ' + TDS ' + inr(m.wht) : '') + multi;
   }
   function venRemark(l) {
     if (l.tdsOf) return 'TDS credited by Vendor';
     const m = l.m;
-    if (!m) return l.kind === 'tds' ? 'TDS credited by Vendor (set off in TDS line)' : CATS[VCAT[l.kind]] || 'Not in our books';
+    if (!m) {
+      if (l.dupOf) return 'Possible duplicate - same voucher no. and amount entered twice by Vendor';
+      return l.kind === 'tds' ? 'TDS credited by Vendor (set off in TDS line)' : CATS[VCAT[l.kind]] || 'Not in our books';
+    }
     if (m.note === l) return 'Note adjusted against ' + (m.s[0].ref || 'invoice') + ' in our books';
-    return m.type === 'opening' ? (m.offset === l ? 'Offsets opening difference' : 'Opening') : m.type === 'amtdiff' ? 'Amount differs - ours ' + inr(-sumA(m.s)) + ' vs Vendor ' + inr(sumV(m.v)) : 'Matched' + (m.type === 'tds' ? ' (net of TDS)' : '') + (m.s.length > 1 ? ' (' + m.s.length + ' lines in our books)' : '');
+    if (m.how === 'reversal') return 'Cancelled / reversed by Vendor - nets off';
+    if (m.type === 'tcs') return 'Includes TCS ' + inr(m.res) + ' not booked by us' + howNote(m);
+    if (m.type === 'gst') return 'GST difference @' + Math.round(m.gst * 100) + '% - ours ' + inr(-sumA(m.s)) + ' vs Vendor ' + inr(sumV(m.v)) + howNote(m);
+    return m.type === 'opening' ? (m.offset === l ? 'Offsets opening difference' : 'Opening') : m.type === 'amtdiff' ? 'Amount differs - ours ' + inr(-sumA(m.s)) + ' vs Vendor ' + inr(sumV(m.v)) + howNote(m) : 'Matched' + (m.type === 'tds' ? ' (net of TDS)' : '') + (m.s.length > 1 ? ' (' + m.s.length + ' lines in our books)' : '') + howNote(m);
   }
 
   // Statement lines: per-item for documents, aggregated for TDS / rounding / opening
@@ -915,14 +1090,15 @@
     const agg = {};
     for (const it of result.items) {
       if (AGG.has(it.cat)) { agg[it.cat] = r2((agg[it.cat] || 0) + it.effect); continue; }
-      const row = { cat: it.cat, label: CATS[it.cat] + (it.cat === 'AMT' ? ' - ' + (it.text || '') : ''), ref: it.ref || '', date: it.date, amount: Math.abs(it.effect), effect: it.effect };
+      const row = { cat: it.cat, label: CATS[it.cat] + (it.cat === 'AMT' || it.cat === 'GST' ? ' - ' + (it.text || '') : ''), ref: it.ref || '', date: it.date, age: it.age, amount: Math.abs(it.effect), effect: it.effect };
       (it.effect > 0 ? add : less).push(row);
     }
-    for (const k of ['OPEN', 'TDS', 'ROUND']) {
+    for (const k of ['OPEN', 'TDS', 'TCS', 'ROUND']) {
       const e = agg[k];
       if (!e || Math.abs(e) < 0.005) continue;
       let label = CATS[k];
       if (k === 'TDS' && e > 0) label = 'TDS credited by Vendor in excess of TDS deducted by us';
+      if (k === 'TCS' && e > 0) label = 'TCS booked by us but not charged by Vendor';
       (e > 0 ? add : less).push({ cat: k, label, ref: '', date: null, amount: Math.abs(e), effect: e });
     }
     const order = Object.keys(CATS);
@@ -931,7 +1107,7 @@
     return { add, less };
   }
 
-  const api = { mergeSap, parseDate, parseAmount, fmtDay, dayNum, dayParts, inr, refKey, parseSapRows, parseVendorPdf, parseVendorRows, parseVendorInvPay, invPayTotals, reconcile, statement, sapRemark, venRemark, CATS, classifyVendor, finishVendor };
+  const api = { mergeSap, parseDate, parseAmount, fmtDay, dayNum, dayParts, inr, refKey, parseSapRows, parseVendorPdf, parseVendorRows, parseVendorInvPay, invPayTotals, tailNum, idTokens, reconcile, statement, sapRemark, venRemark, CATS, classifyVendor, finishVendor };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   root.RecoEngine = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);
