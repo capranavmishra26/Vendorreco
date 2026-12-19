@@ -267,6 +267,8 @@
       v.warnings.forEach(w => notes.push(['', v.file + ': ' + w]));
     });
     st.sapRes.warnings.forEach(w => notes.push(['', w]));
+    const clr = r.stats.excluded.clearing || [];
+    if (clr.length) notes.push(['', clr.length + ' SAP clearing entr' + (clr.length === 1 ? 'y' : 'ies') + ' (net nil) left out of the reco: listed on the Checks tab.']);
     if (r.stats.excluded.sap || r.stats.excluded.ven) notes.push(['', 'Left out after the as-on date: ' + r.stats.excluded.sap + ' SAP and ' + r.stats.excluded.ven + ' vendor lines.']);
     $('notices').innerHTML = notes.map(([c, t]) => `<div class="notice ${c}">${esc(t)}</div>`).join('');
     const vb = r.vendorBal, ob = r.ourBal;
@@ -352,6 +354,7 @@
     const HOW = { opening: 'Opening balances', internal: 'Transfers between our accounts', reference: 'By invoice / note number', amount: 'By amount and date', 'tds-rate': 'Difference = standard TDS rate', group: 'Several lines vs one entry', combined: 'Combined payments (sum of 2-4)', 'amount-late': 'Unique amount, booked late' };
     $('checks').innerHTML = `<h3>Vendor statements read</h3><div class="scroll"><table><thead><tr><th>File</th><th class="n">Lines</th><th class="n">Opening (Dr +)</th><th class="n">Closing read</th><th class="n">Closing printed</th><th>Check</th></tr></thead><tbody>${rowsV}</tbody></table></div>
       <h3 style="margin-top:22px">SAP lines read</h3><div class="scroll"><table><thead><tr><th>Source</th><th class="n">Lines</th><th class="n">Balance (Cr -)</th><th>Account</th></tr></thead><tbody>${rowsS}</tbody></table></div>
+      ${(r.stats.excluded.clearing || []).length ? `<h3 style="margin-top:22px">SAP clearing entries left out (net nil)</h3><div class="scroll"><table><thead><tr><th>Document</th><th>Type</th><th>Posting date</th><th>Sp. G/L</th><th class="n">Amount</th><th>Text</th></tr></thead><tbody>${r.stats.excluded.clearing.map(e => `<tr><td>${esc(e.docNo)}</td><td>${esc(e.docType)}</td><td>${fd(e.postDate ?? e.date)}</td><td>${esc(e.sgl)}</td><td class="n">${inr(e.amt)}</td><td>${esc(e.text)}</td></tr>`).join('')}</tbody></table></div>` : ''}
       <h3 style="margin-top:22px">How matches were made</h3><div class="scroll"><table><tbody>${Object.entries(kinds).map(([k, n]) => `<tr><td>${esc(HOW[k] || k)}</td><td class="n">${n}</td></tr>`).join('')}</tbody></table></div>
       <p class="help">Proof: balance per vendor + additions - deductions = balance per SAP; unexplained ${inr(r.unexplained)}.</p>`;
   }
@@ -526,7 +529,13 @@
     wc.addRow([]);
     wc.addRow(['SAP source', 'Lines', 'Balance']).font = bold;
     st.sap.flatMap(x => x.parsed).forEach(p => wc.addRow([p.file, p.entries.length, r2(p.entries.reduce((a, e) => a + e.amt, 0))]));
-    wc.getColumn(3).numFmt = NUM; wc.getColumn(4).numFmt = NUM;
+    const clr = r.stats.excluded.clearing || [];
+    if (clr.length) {
+      wc.addRow([]);
+      wc.addRow(['SAP clearing entries left out of the reco (net nil)', 'Document', 'Amount', 'Posting date']).font = bold;
+      clr.forEach(e => { const x = wc.addRow([(e.docType ? e.docType + ' ' : '') + (e.sgl ? '[' + e.sgl + '] ' : '') + (e.text || ''), e.docNo, e.amt, dt(e.postDate ?? e.date)]); x.getCell(4).numFmt = DATE; });
+    }
+    wc.getColumn(3).numFmt = NUM; wc.eachRow(x => { if (!(x.getCell(4).value instanceof Date)) x.getCell(4).numFmt = NUM; });
 
     const buf = await wb.xlsx.writeBuffer();
     const blob = new Blob([buf], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });

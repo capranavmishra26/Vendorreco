@@ -593,7 +593,32 @@
     const tol = opt.tol;
     const asOn = opt.asOn;
     const excluded = { sap: 0, ven: 0 };
-    const S = sapRes.entries.filter(e => { if (asOn != null && e.kind !== 'opening' && (e.postDate ?? e.date) > asOn) { excluded.sap++; return false; } return true; }).map(e => ({ ...e, m: null }));
+    const S0 = sapRes.entries.filter(e => { if (asOn != null && e.kind !== 'opening' && (e.postDate ?? e.date) > asOn) { excluded.sap++; return false; } return true; });
+    // SAP clearing entries have no vendor counterpart and are left out of the reco: nil lines, and documents
+    // (e.g. advance clearing: special G/L A -> normal) whose lines cancel out, as a whole or in +X / -X pairs
+    const clearing = new Set();
+    {
+      const byDoc = new Map();
+      for (const e of S0) {
+        if (e.kind === 'opening') continue;
+        if (Math.abs(e.amt) < 0.005) { clearing.add(e); continue; }
+        if (!e.docNo) continue;
+        const k = e.docNo + '|' + (e.file || '');
+        if (!byDoc.has(k)) byDoc.set(k, []);
+        byDoc.get(k).push(e);
+      }
+      for (const [, es] of byDoc) {
+        if (es.length < 2) continue;
+        if (Math.abs(es.reduce((a, e) => a + e.amt, 0)) < 0.005) { es.forEach(e => clearing.add(e)); continue; }
+        for (const a of es) {
+          if (clearing.has(a) || a.amt <= 0) continue;
+          const b = es.find(x => !clearing.has(x) && x !== a && Math.abs(x.amt + a.amt) < 0.005);
+          if (b) { clearing.add(a); clearing.add(b); }
+        }
+      }
+    }
+    excluded.clearing = [...clearing];
+    const S = S0.filter(e => !clearing.has(e)).map(e => ({ ...e, m: null }));
     const V = [];
     venList.forEach(vr => vr.lines.forEach(l => {
       if (asOn != null && l.kind !== 'opening' && l.date != null && l.date > asOn) { excluded.ven++; return; }
