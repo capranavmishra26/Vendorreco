@@ -86,7 +86,12 @@
         } else {
           const sheets = await readSheets(f);
           const tries = sheets.map(s => ({ s, p: E.parseVendorRows(s.rows, f.name) })).sort((a, b) => b.p.lines.length - a.p.lines.length);
-          src = { name: f.name, type: 'sheet', sheets, sheet: tries[0].s.name, parsed: tagLines(tries[0].p) };
+          src = { name: f.name, type: 'sheet', sheets, sheet: tries[0].s.name };
+          // a hand-kept sheet of invoices and payments received (no running balance) is read as such
+          const ip = E.parseVendorInvPay(sheets, f.name);
+          const ledgerN = tries[0].p.lines.length;
+          src.mode = ip.lines.length && !ip.ledgerLike && (!ledgerN || ip.lines.length > ledgerN) ? 'invpay' : 'ledger';
+          src.parsed = tagLines(src.mode === 'invpay' ? ip : tries[0].p);
         }
         st.ven.push(src);
         if (!$('vName').value && src.parsed.title) $('vName').value = cleanTitle(src.parsed.title);
@@ -123,10 +128,16 @@
       if (v.type === 'manual') chk = `<label>Vendor closing <input type="number" step="0.01" data-man-close value="${p.statedClosing == null ? '' : Math.abs(p.statedClosing)}" style="width:9em"></label>
           <select data-man-side><option value="dr" ${p.statedClosing != null && p.statedClosing < 0 ? '' : 'selected'}>Dr</option><option value="cr" ${p.statedClosing != null && p.statedClosing < 0 ? 'selected' : ''}>Cr</option></select>`;
       else if (!n) chk = '<span class="bad">No lines read. Scanned? Enter them by hand.</span>';
+      else if (p.format === 'invpay') {
+        const t = E.invPayTotals(p.lines);
+        chk = `<span class="ok">Balancing figure ${inr(Math.abs(t.closing))} ${t.closing >= 0 ? 'Dr' : 'Cr'}</span><span>= ${t.open ? 'opening ' + inr(t.open) + ' + ' : ''}invoices ${inr(t.inv)} − payments received ${inr(t.pay)}</span>` +
+          (p.check === 'diff' ? `<span class="bad">vendor's sheet shows ${inr(p.statedClosing)}</span>` : p.check === 'ok' ? '<span class="ok">agrees with vendor\'s balance</span>' : '');
+      }
       else if (p.check === 'ok') chk = `<span class="ok">Closing ${inr(Math.abs(p.computedClosing))} ${p.computedClosing >= 0 ? 'Dr' : 'Cr'} agrees with statement</span>`;
       else if (p.check === 'diff') chk = `<span class="bad">Read ${inr(p.computedClosing)} vs statement ${inr(p.statedClosing)}: check Vendor lines</span>`;
       else chk = `<span class="warn">Closing ${inr(Math.abs(p.computedClosing))} ${p.computedClosing >= 0 ? 'Dr' : 'Cr'} (no printed total to check)</span>`;
-      const sheetUi = v.type === 'sheet' && v.sheets.length > 1 ? `<select data-ven-sheet="${i}" aria-label="Sheet">${v.sheets.map(s => `<option ${s.name === v.sheet ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}</select>` : '';
+      const modeUi = v.type === 'sheet' ? `<select data-ven-mode="${i}" aria-label="Read as"><option value="ledger" ${v.mode !== 'invpay' ? 'selected' : ''}>Ledger (Dr / Cr)</option><option value="invpay" ${v.mode === 'invpay' ? 'selected' : ''}>Invoices &amp; payments received</option></select>` : '';
+      const sheetUi = modeUi + (v.type === 'sheet' && v.mode !== 'invpay' && v.sheets.length > 1 ? `<select data-ven-sheet="${i}" aria-label="Sheet">${v.sheets.map(s => `<option ${s.name === v.sheet ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}</select>` : '');
       return `<li><span class="nm">${esc(v.name)}</span><button class="x" type="button" data-del-ven="${i}" aria-label="Remove ${esc(v.name)}">×</button>
         <span class="meta"><span>${n} lines</span>${sheetUi}${chk}</span></li>`;
     }).join('');
@@ -150,6 +161,13 @@
     if (d) { st.ven.splice(+d.dataset.delVen, 1); renderLists(); dirty(); if (st.result) renderVen(); }
   });
   $('venList').addEventListener('change', e => {
+    const md = e.target.closest('[data-ven-mode]');
+    if (md) {
+      const v = st.ven[+md.dataset.venMode];
+      v.mode = md.value;
+      v.parsed = tagLines(v.mode === 'invpay' ? E.parseVendorInvPay(v.sheets, v.name) : E.parseVendorRows(v.sheets.find(x => x.name === v.sheet).rows, v.name));
+      renderLists(); dirty(); if (st.result) renderVen(); return;
+    }
     const s = e.target.closest('[data-ven-sheet]');
     if (s) {
       const v = st.ven[+s.dataset.venSheet];
@@ -199,6 +217,8 @@
 
   /* ---------- helpers on results ---------- */
   const vendorName = () => $('vName').value.trim() || 'Vendor';
+  // a vendor statement kept as invoices + payments received has no balance of its own: ours is the balancing figure
+  const derivedNote = () => (st.vens && st.vens.some(v => v.format === 'invpay') ? ' (balancing figure: invoices less payments received)' : '');
   const companyName = () => $('cName').value.trim() || 'our books';
   function asOnDay() {
     if ($('asOn').value) return E.parseDate($('asOn').value);
@@ -266,7 +286,7 @@
     const ours = r2(vb + addT - lessT);
     const line = x => `<tr><td>${esc(x.label)}</td><td>${esc(x.ref)}</td><td>${fd(x.date)}</td><td class="n">${inr(x.amount)}</td><td></td></tr>`;
     $('stmtTbl').innerHTML = `<thead><tr><th>Particulars</th><th>Reference</th><th>Date</th><th class="n">Amount ₹</th><th class="n">Total ₹</th></tr></thead><tbody>
-      <tr class="big"><td>Closing balance as per ${esc(vendorName())}</td><td>${vSide(vb)}</td><td></td><td></td><td class="n">${inr(vb)}</td></tr>
+      <tr class="big"><td>Closing balance as per ${esc(vendorName())}${derivedNote() ? `<br><small style="font-weight:400;font-size:13px;color:var(--mute)">${esc(derivedNote().trim())}</small>` : ''}</td><td>${vSide(vb)}</td><td></td><td></td><td class="n">${inr(vb)}</td></tr>
       <tr class="sec"><td colspan="5">Add</td></tr>${s.add.map(line).join('') || '<tr><td colspan="5">Nil</td></tr>'}
       <tr class="tot"><td>Total additions</td><td></td><td></td><td></td><td class="n">${inr(addT)}</td></tr>
       <tr class="sec less"><td colspan="5">Less</td></tr>${s.less.map(line).join('') || '<tr><td colspan="5">Nil</td></tr>'}
@@ -426,7 +446,7 @@
     const acct = st.sapRes.account ? ' (Vendor code ' + st.sapRes.account + ')' : '';
     ws.getCell('B3').value = vName + acct + '  vs  ' + cName;
     let row = 5;
-    ws.getCell('C' + row).value = 'Closing Balance As per ' + vName; ws.getCell('D' + row).value = vSide(r.vendorBal); ws.getCell('F' + row).value = r.vendorBal;
+    ws.getCell('C' + row).value = 'Closing Balance As per ' + vName + derivedNote(); ws.getCell('D' + row).value = vSide(r.vendorBal); ws.getCell('F' + row).value = r.vendorBal;
     ws.getRow(row).font = bold;
     const startRow = row;
     const block = (title, items) => {
@@ -493,6 +513,16 @@
     wc.columns = [{ width: 44 }, { width: 18 }, { width: 18 }, { width: 18 }];
     wc.addRow(['Vendor statement', 'Lines', 'Closing read', 'Closing printed']).font = bold;
     st.vens.forEach(v => wc.addRow([v.file, v.lines.length, v.computedClosing, v.statedClosing]));
+    st.vens.filter(v => v.format === 'invpay').forEach(v => {
+      const t = E.invPayTotals(v.lines);
+      wc.addRow([]);
+      wc.addRow(['Balancing figure - ' + v.file]).font = bold;
+      wc.addRow(['Opening balance', null, t.open]);
+      wc.addRow(['Add: Invoices raised by vendor', null, t.inv]);
+      wc.addRow(['Less: Payments received by vendor', null, t.pay]);
+      const n = wc.rowCount;
+      wc.addRow(['Closing balance as per vendor (derived)', null, { formula: `C${n - 2}+C${n - 1}-C${n}`, result: t.closing }]).font = bold;
+    });
     wc.addRow([]);
     wc.addRow(['SAP source', 'Lines', 'Balance']).font = bold;
     st.sap.flatMap(x => x.parsed).forEach(p => wc.addRow([p.file, p.entries.length, r2(p.entries.reduce((a, e) => a + e.amt, 0))]));

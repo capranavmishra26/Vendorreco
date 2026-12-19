@@ -401,6 +401,176 @@
     return finishVendor(res);
   }
 
+  /* ---------- vendor statement: list of invoices + list of payments received (no running balance) ----------
+     A hand-kept vendor sheet: invoice table(s) and payment table(s), on one sheet (stacked or side by side),
+     on separate sheets, or as one table with an invoice amount column and a payment received column.
+     The vendor's closing is the balancing figure: opening + invoices - payments received. */
+  const IP_DATE = /date|\bdt\b\.?|\bdated\b/;
+  const IP_REF = /inv(oice)?\.? ?(no|num|#)|bill ?(no|num|#)|vch|voucher|ref|utr|cheque|chq|\bdoc|txn|transaction|instrument|\bno\.?$|number/;
+  const IP_SERIAL = /^s\.? ?no\.?$|^sr\.? ?no\.?$|^sl\.? ?no\.?$|^#$/;
+  const IP_PART = /particular|narration|description|remark|details|mode|bank|customer|party|item/;
+  const IP_AMT = /amount|amt|value|total|receiv|paid|payment|receipt|rs\.?|inr|₹|tds/;
+  const IP_SKIP = /taxable|basic|cgst|sgst|igst|utgst|\bgst\b|\btax\b|cess|qty|quantity|rate|price|freight|weight|discount|hsn|due|balance|outstanding|pending|short|excess/;
+  const IP_STRONG = /grand|gross|invoice (value|amount|amt)|bill (value|amount|amt)|inv\.? ?(value|amount|amt)|incl|net (amount|payable|value)|total (amount|value|invoice)|^total$/;
+  const IP_PAYW = /receiv|paid|payment|pymt|receipt|collection|deposit|utr|cheque|chq|neft|rtgs|imps|\bupi\b|bank/;
+  const IP_INVW = /invoice|\binv\b|bill|sale|supply|dispatch|despatch/;
+  const IP_TOTAL = /^(sub ?)?total\b|^grand total|^closing|^net (balance|outstanding|receivable|due|amount)|^balance\b|^bal\.?\b|^outstanding|^amount due|^due amount|^total outstanding/i;
+  const ipLabel = (r, js) => { for (const j of js) { const c = r[j]; if (c == null || c instanceof Date || typeof c === 'number') continue; const s = String(c).trim(); if (s && parseAmount(s) == null && parseDate(s) == null && !/^\d+\.?$/.test(s)) return s; } return ''; };
+
+  function ipHeader(cells) {
+    const low = cells.map(c => (c instanceof Date || typeof c === 'number' ? '' : String(c ?? '').trim().toLowerCase().replace(/\s+/g, ' ')));
+    if (low.some(s => parseDate(s) != null || AMT_RE.test(s))) return null; // a data row
+    const has = re => low.some(s => re.test(s));
+    if (has(/^(debit|dr\.?)( amount)?$/) && has(/^(credit|cr\.?)( amount)?$/)) return { ledger: true };
+    if (has(/^(running )?balance$|^bal\.?$|closing balance/) && has(/^(debit|credit|dr|cr)\b/)) return { ledger: true };
+    const cols = low.map((s, j) => {
+      if (!s) return null;
+      if (IP_DATE.test(s) && !/due|update/.test(s)) return { j, k: 'date', s };
+      if (IP_SERIAL.test(s)) return { j, k: 'serial', s };
+      if (IP_REF.test(s) && !/amount|amt|value/.test(s)) return { j, k: 'ref', s };
+      if (IP_PART.test(s) && !/amount|amt|value/.test(s)) return { j, k: 'part', s };
+      if (IP_AMT.test(s)) return { j, k: 'amt', s };
+      return { j, k: 'other', s };
+    });
+    const dates = cols.filter(c => c && c.k === 'date').length, amts = cols.filter(c => c && c.k === 'amt').length;
+    if (!dates || !amts || cols.filter(Boolean).length < 2) return null;
+    return { cols, low };
+  }
+
+  function ipSide(s, ctx) {
+    if (/tds|tax deducted|194/.test(s)) return 'tds';
+    if (IP_PAYW.test(s)) return 'pay';
+    if (IP_INVW.test(s)) return 'inv';
+    if (ctx.pay && !ctx.inv) return 'pay';
+    if (ctx.inv && !ctx.pay) return 'inv';
+    return null;
+  }
+
+  // the column groups of one header row: runs of filled cells, split again at each further date column
+  function ipSpecs(h, contextText, sheetName) {
+    const groups = [];
+    let cur = null;
+    h.cols.forEach(c => {
+      if (!c) { cur = null; return; }
+      if (!cur || (c.k === 'date' && cur.some(x => x.k === 'date') && cur.some(x => x.k === 'amt'))) {
+        const next = [];
+        // "Inv No | Inv Date | Inv Amt | UTR | Pay Date | Pay Amt": the UTR belongs to the payment
+        if (cur) while (cur.length && cur[cur.length - 1].k === 'ref' && /utr|chq|cheque|txn|transaction|instrument|neft|rtgs|receipt/.test(cur[cur.length - 1].s)) next.unshift(cur.pop());
+        cur = next; groups.push(cur);
+      }
+      cur.push(c);
+    });
+    const ctxAll = (contextText + ' ' + sheetName).toLowerCase();
+    const specs = [];
+    groups.forEach((g, gi) => {
+      const gText = g.map(c => c.s).join(' ');
+      // context for an ambiguous "Amount" column: this group's own headers, then a title above it, then the sheet name
+      const ctx = { pay: IP_PAYW.test(gText), inv: IP_INVW.test(gText) };
+      if (!ctx.pay && !ctx.inv) { ctx.pay = IP_PAYW.test(ctxAll); ctx.inv = IP_INVW.test(ctxAll); }
+      let amts = g.filter(c => c.k === 'amt').map(c => ({ c, side: ipSide(c.s, ctx) }));
+      amts = amts.filter(a => !IP_SKIP.test(a.c.s) || IP_STRONG.test(a.c.s) && !/total (gst|tax)|tax total/.test(a.c.s) || a.side === 'tds');
+      // several invoice-side columns (taxable, GST, total): keep the invoice total only
+      const invs = amts.filter(a => a.side !== 'pay' && a.side !== 'tds');
+      if (invs.length > 1) {
+        const strong = invs.find(a => IP_STRONG.test(a.c.s)) || invs[invs.length - 1];
+        amts = amts.filter(a => !invs.includes(a) || a === strong);
+      }
+      const pays = amts.filter(a => a.side === 'pay');
+      if (pays.length > 1) { const keep = pays.find(a => /amount|amt|receiv|paid/.test(a.c.s)) || pays[0]; amts = amts.filter(a => a.side !== 'pay' || a === keep); }
+      for (const a of amts) {
+        const left = g.filter(c => c.k === 'date' && c.j < a.c.j);
+        const date = (left.length ? left[left.length - 1] : g.find(c => c.k === 'date')) || h.cols.filter(c => c && c.k === 'date').sort((x, y) => Math.abs(x.j - a.c.j) - Math.abs(y.j - a.c.j))[0];
+        const refs = g.filter(c => c.k === 'ref');
+        const side = a.side || 'inv';
+        const pref = side === 'inv' ? refs.find(c => /inv|bill|vch|voucher|doc|no/.test(c.s) && !/utr|chq|cheque|txn/.test(c.s)) : refs.find(c => /utr|chq|cheque|txn|transaction|instrument|ref/.test(c.s));
+        specs.push({ amt: a.c.j, side, guessed: !a.side, date: date ? date.j : null, ref: (pref || refs[0] || {}).j, part: (g.find(c => c.k === 'part') || {}).j, cols: g.map(c => c.j), head: a.c.s, gi });
+      }
+    });
+    return specs;
+  }
+
+  // sheets: [{ name, rows }]
+  function parseVendorInvPay(sheets, fileName) {
+    const res = { file: fileName || '', lines: [], warnings: [], statedClosing: null, title: '', period: '', format: 'invpay', ledgerLike: false, tables: [] };
+    let guessed = 0;
+    for (const sh of sheets) {
+      const rows = sh.rows || [];
+      let specs = null, above = [];
+      const lastDate = {};
+      for (let i = 0; i < rows.length; i++) {
+        const r = rows[i] || [];
+        const cellsTxt = r.map(c => (c instanceof Date ? '' : String(c ?? '').trim()));
+        const rowText = cellsTxt.filter(Boolean).join(' ');
+        if (!rowText) continue;
+        const h = ipHeader(r);
+        if (h && h.ledger) { res.ledgerLike = true; specs = null; continue; }
+        if (h) {
+          specs = ipSpecs(h, above.slice(-3).join(' '), sh.name);
+          specs.forEach(s => { if (s.guessed) guessed++; });
+          res.tables.push({ sheet: sh.name, row: i + 1, cols: specs.map(s => s.side + ': ' + s.head) });
+          above = [];
+          continue;
+        }
+        // opening balance given as a line ("Opening Balance  1,25,000.00")
+        if (/opening/i.test(rowText) && !res.lines.some(l => l.kind === 'opening')) {
+          let a = null, side = 'inv';
+          if (specs) for (const s of specs) { const v = parseAmount(r[s.amt]); if (v != null && v !== 0) { a = v; side = s.side === 'inv' ? 'inv' : 'pay'; break; } }
+          if (a == null) { const j = cellsTxt.findIndex(t => /opening/i.test(t)); for (let k = j + 1; k < r.length && a == null; k++) { const v = parseAmount(r[k]); if (v != null && !(r[k] instanceof Date)) a = v; } if (a == null) { const m = rowText.match(/opening[^0-9-]*(-?[\d,]+(?:\.\d+)?)\s*(dr|cr)?/i); if (m) a = parseAmount(m[1]) * (m[2] && m[2].toLowerCase() === 'cr' ? -1 : 1); } else if (/\bcr\.?\b/i.test(rowText)) a = -Math.abs(a); }
+          if (a != null && a !== 0) {
+            const x = side === 'inv' ? a : -a;
+            res.lines.push({ date: null, part: 'Opening Balance', vtype: '', vch: '', dr: x > 0 ? x : 0, cr: x < 0 ? -x : 0, kind: 'opening' });
+            continue;
+          }
+        }
+        // a text-only line (e.g. "Payments Received") titles the next table below it
+        if (specs && !r.some(c => c instanceof Date || typeof c === 'number' || parseAmount(c) != null)) { above.push(rowText); continue; }
+        if (!specs) { above.push(rowText); if (!res.title && sh === sheets[0] && rowText.length > 3 && rowText.length < 90 && !/\d{4,}/.test(rowText)) res.title = rowText; continue; }
+        const rowLabel = ipLabel(r, r.map((_, j) => j));
+        if (IP_TOTAL.test(rowLabel) && !specs.some(s => s.date != null && parseDate(r[s.date]) != null)) {
+          // a printed balance / outstanding line: keep it as the vendor's stated closing; plain totals are ignored
+          if (/closing|balance|\bbal\b|outstanding|due|receivable/i.test(rowLabel)) {
+            const nums = r.map(c => (c instanceof Date ? null : parseAmount(c))).filter(v => v != null && v !== 0);
+            if (nums.length) res.statedClosing = r2(nums[nums.length - 1] * (/\bcr\.?\b/i.test(rowText) ? -1 : 1));
+          }
+          continue;
+        }
+        for (const s of specs) {
+          const a = parseAmount(r[s.amt]);
+          if (a == null || Math.abs(a) < 0.005) continue;
+          if (IP_TOTAL.test(ipLabel(r, s.cols)) && (s.date == null || parseDate(r[s.date]) == null)) continue; // side-by-side table total
+          const d = s.date == null ? null : parseDate(r[s.date]);
+          const ref = s.ref == null ? '' : String(r[s.ref] ?? '').trim();
+          const part = s.part == null ? '' : String(r[s.part] ?? '').trim();
+          if (d == null && !ref && !part) continue; // stray figure (column total without a label)
+          const key = sh.name + '|' + s.gi + '|' + s.amt;
+          const date = d ?? lastDate[key] ?? null;
+          if (d != null) lastDate[key] = d;
+          const x = s.side === 'inv' ? a : -a;
+          const vtype = s.side === 'inv' ? (a < 0 ? 'Credit Note' : 'Invoice') : s.side === 'tds' ? 'TDS' : 'Payment Received';
+          res.lines.push({ date, part: part || (s.side === 'inv' ? 'Invoice' : s.side === 'tds' ? 'TDS' : 'Payment received'), vtype, vch: ref, dr: x > 0 ? r2(x) : 0, cr: x < 0 ? r2(-x) : 0, kind: '' });
+        }
+      }
+    }
+    if (guessed) res.warnings.push('Could not tell from the headings whether ' + guessed + ' amount column(s) were invoices or payments; read them as invoices. Check the Vendor lines tab.');
+    res.lines.sort((a, b) => (a.kind === 'opening' ? -1 : 0) - (b.kind === 'opening' ? -1 : 0) || (a.date ?? 0) - (b.date ?? 0));
+    finishVendor(res);
+    // the vendor's own balance line may be printed either way round
+    if (res.statedClosing != null && Math.abs(Math.abs(res.statedClosing) - Math.abs(res.computedClosing)) < 1 && Math.abs(res.statedClosing - res.computedClosing) >= 1) { res.statedClosing = -res.statedClosing; res.check = 'ok'; }
+    return res;
+  }
+
+  // totals behind the balancing figure of an invoice + payment statement
+  function invPayTotals(lines) {
+    const t = { open: 0, inv: 0, pay: 0 };
+    for (const l of lines) {
+      if (l.kind === 'opening') t.open += l.v;
+      else if (l.v > 0) t.inv += l.v;
+      else t.pay -= l.v;
+    }
+    t.open = r2(t.open); t.inv = r2(t.inv); t.pay = r2(t.pay); t.closing = r2(t.open + t.inv - t.pay);
+    return t;
+  }
+
   /* ---------- matching ---------- */
   const NATURE = { invoice: 'inv', dn: 'pay', payment: 'pay', payrev: 'inv', jvdr: 'pay', jvcr: 'inv', opening: 'open' };
   const VNATURE = { invoice: 'inv', refund: 'inv', dn: 'inv', payment: 'pay', cn: 'pay', ourSale: 'pay', tds: 'tds', opening: 'open' };
@@ -736,7 +906,7 @@
     return { add, less };
   }
 
-  const api = { mergeSap, parseDate, parseAmount, fmtDay, dayNum, dayParts, inr, refKey, parseSapRows, parseVendorPdf, parseVendorRows, reconcile, statement, sapRemark, venRemark, CATS, classifyVendor, finishVendor };
+  const api = { mergeSap, parseDate, parseAmount, fmtDay, dayNum, dayParts, inr, refKey, parseSapRows, parseVendorPdf, parseVendorRows, parseVendorInvPay, invPayTotals, reconcile, statement, sapRemark, venRemark, CATS, classifyVendor, finishVendor };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   root.RecoEngine = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);

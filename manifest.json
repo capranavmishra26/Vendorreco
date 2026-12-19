@@ -1,0 +1,19 @@
+{
+  "manifest_version": 3,
+  "name": "Vendor Reco",
+  "short_name": "Vendor Reco",
+  "version": "1.0.0",
+  "description": "Reconcile a vendor's ledger statement (PDF or Excel) with the SAP vendor ledger and download the reconciliation in Excel. Works offline; files never leave this computer.",
+  "icons": {
+    "16": "icons/icon-192.png",
+    "48": "icons/icon-192.png",
+    "128": "icons/icon-192.png"
+  },
+  "action": {
+    "default_title": "Open Vendor Reco"
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "offline_enabled": true
+}

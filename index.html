@@ -6,7 +6,6 @@
 <title>Vendor Reco</title>
 <meta name="description" content="Reconcile a vendor's ledger statement (PDF or Excel) with the SAP vendor ledger and download the reconciliation in Excel.">
 <meta name="theme-color" content="#0b1433">
-<link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" href="icons/icon-192.png">
 <link rel="apple-touch-icon" href="icons/icon-192.png">
 <style>
@@ -127,7 +126,7 @@ dialog .acts{display:flex;gap:10px;justify-content:flex-end;margin-top:12px;flex
       <h2><span class="num">2</span>Vendor's statement</h2>
       <label class="drop" id="venDrop">
         <input type="file" id="venFile" accept=".pdf,.xlsx,.xls,.xlsm,.csv" multiple>
-        <b>Drop the vendor's ledger</b><br>PDF (Tally, Busy etc.) or Excel. Several plants? Add all.
+        <b>Drop the vendor's ledger</b><br>PDF (Tally, Busy etc.) or Excel. Several plants? Add all.<br>An Excel of invoices and payments received also works: the closing is worked out.
       </label>
       <ul class="files" id="venList"></ul>
       <button class="link" id="manualBtn" type="button">Scanned PDF? Enter or paste the vendor's lines by hand</button>
