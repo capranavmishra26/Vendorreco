@@ -36,26 +36,55 @@ Needs Python 3 (already installed) and Chrome. All files are read inside Chrome;
    customer, add the customer account too (tick the sheet). Transfers between the two cancel out.
 2. **Vendor's statement**: drop the vendor's PDF ledger(s) (Tally/Busy style) or Excel. Add all plants.
    Each file shows whether the lines read add up to the closing balance printed on the statement.
+   An Excel of invoices and payments received (no running balance) is also read: the vendor's closing
+   is then the balancing figure (opening + invoices − payments). Each Excel file has a "Read as" switch.
    Scanned PDF: use "Enter or paste the vendor's lines by hand".
-3. **Reconcile** → review the Statement, Our books and Vendor lines tabs → **Download Excel**.
+3. **Reconcile** → review the Statement (with Days old), Our books, Vendor lines, Letter and Checks tabs →
+   **Download Excel** (Summary, Ledger, Vendor Ledger, Checks, Ageing, Confirmation Letter).
 
 Mis-read vendor lines can be corrected on the Vendor lines tab (date, amounts, "Read as"), then click
 Reconcile again. Remarks can be edited by clicking them; edited remarks go into the Excel file.
+
+**Memory**: remarks you edit and "Read as" choices are remembered per vendor (SAP vendor code) on this
+computer and carried into the next reco; items still open from the last reco are marked "b/f". The
+Checks tab has a link to forget them.
+
+**Letter tab**: a balance confirmation letter to the vendor listing the reconciling items, to copy into
+an email or open in the mail program.
+
+**Bulk reco** (button at the top): drop one FBL1N with many vendor accounts and all the vendors'
+statements. Each statement is paired with an account by the account number in its file name, the vendor
+name, or common amounts (other plants of the same vendor follow). Reconcile all gives one line per vendor;
+Open loads a vendor into the main screen; Download all gives a Bulk Summary, All Open Items with ageing,
+and one Summary sheet per vendor.
+
+## Before matching
+
+- Entries after the as-on date are left out.
+- SAP clearing entries (nil lines, and clearing documents whose lines cancel out) are left out and
+  listed on the Checks tab.
 
 ## Matching order
 
 1. Opening balances (plus a line that exactly explains the opening difference)
 2. Transfers between our own accounts (vendor ↔ customer)
 3. Invoice / note number (normalised: `SP/002/26-27` = `SP/2/26-27`)
-4. Amount on the nearest date: exact, rounding (setting), or net of SAP withholding tax
-5. Difference equal to a standard TDS rate (0.1%, 1%, 2%, 5%, 10%) on the vendor's amount
-6. One SAP document split over several lines vs one vendor entry, and vice versa
-7. Combined payments (2 to 4 entries adding up) within the payment window
-8. Unique amount on both sides, booked late (up to 200 days apart)
-9. Amount difference fully explained by one vendor credit / debit note
-10. Vendor TDS journals tied to TDS deducted by us (remark only)
+4. Same invoice serial once prefix / financial year are dropped (`26-27/UP/072` = `UP072`), amounts agreeing
+5. Reversals: an entry and its exact reversal on the same side (same reference, or marked reversal /
+   cancelled) net off
+6. PO number (44xxxxxxxx / 45xxxxxxxx) or UTR / cheque / transaction number found on both sides
+7. Amount on the nearest date: exact, rounding (setting), or net of SAP withholding tax
+8. Difference equal to a standard rate on one side: TDS (0.1%, 1%, 2%, 5%, 10%), TCS charged by the
+   vendor (0.1% / 0.075%), or GST on one side only (5%, 12%, 18%, 28%)
+9. One SAP document split over several lines vs one vendor entry, and vice versa
+10. Combined payments (2 to 4 entries adding up) within the payment window
+11. Unique amount on both sides, booked late (up to 200 days apart)
+12. Amount difference fully explained by one vendor credit / debit note
+13. Vendor TDS journals tied to TDS deducted by us (remark only)
 
-Everything left becomes a reconciling item. Sign rule: balance per vendor (their Dr = we owe them)
+Everything left becomes a reconciling item. Unmatched entries that repeat the same reference and amount
+are flagged as possible duplicates; our entries dated after the vendor statement's last date are shown
+separately; each item shows how many days old it is. Sign rule: balance per vendor (their Dr = we owe them)
 \+ Add − Less = balance per SAP, so the statement always closes to zero; the real check is that the
 vendor lines read agree with the vendor's printed closing balance.
 

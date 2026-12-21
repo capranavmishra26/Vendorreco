@@ -6,6 +6,7 @@
 <title>Vendor Reco</title>
 <meta name="description" content="Reconcile a vendor's ledger statement (PDF or Excel) with the SAP vendor ledger and download the reconciliation in Excel.">
 <meta name="theme-color" content="#0b1433">
+<link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" href="icons/icon-192.png">
 <link rel="apple-touch-icon" href="icons/icon-192.png">
 <style>
@@ -104,6 +105,7 @@ dialog .acts{display:flex;gap:10px;justify-content:flex-end;margin-top:12px;flex
 .empty{margin-top:22px;color:var(--mute);border:1px solid var(--line);border-radius:16px;padding:22px;display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr))}
 .empty h3{color:var(--ink);font-size:17px;margin-bottom:4px}
 .empty p{margin:0;font-size:14px}
+.credit{text-align:center;color:var(--mute);font-size:13px;padding:14px 16px 20px;margin-top:-40px}
 @media(max-width:600px){.bar p{display:none}.row2{grid-template-columns:1fr}table{font-size:13px}.stack thead{display:none}.stack tr{display:grid;padding-block:10px}.stack td{display:flow-root;border:0;padding:3px 0;padding-inline-start:8em;text-align:start}.stack td::before{content:attr(data-l);float:inline-start;width:7.5em;margin-inline-start:-8em;white-space:normal;color:var(--mute)}.stack td:empty{display:none}}
 </style>
 </head>
@@ -214,6 +216,8 @@ dialog .acts{display:flex;gap:10px;justify-content:flex-end;margin-top:12px;flex
     <div class="pane" id="pane-chk" hidden><div id="checks"></div></div>
   </section>
 </main>
+
+<footer class="credit">Created by CA Pranav Mishra</footer>
 
 <dialog id="pasteDlg">
   <h3>Paste vendor lines</h3>
