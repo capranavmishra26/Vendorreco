@@ -1,6 +1,6 @@
 # Vendor Reco
 
-Chrome app that reconciles a vendor's ledger statement with the SAP vendor ledger (FBL1N) and produces the
+Chrome app that reconciles a vendor's ledger statement with the vendor's ledger in our books (SAP, Tally, Busy or other) and produces the
 Add / Less reconciliation statement plus an Excel file in the usual layout.
 
 ## Open online
@@ -32,7 +32,9 @@ Needs Python 3 (already installed) and Chrome. All files are read inside Chrome;
 
 ## Using it
 
-1. **Our books**: drop the SAP vendor line-items export (.xlsx/.xls/.csv). If the party is also a
+1. **Our books**: drop the vendor's ledger from our books: SAP line items (FBL1N), a Tally or Busy
+   ledger, any other Dr / Cr ledger, or a list of invoices and payments, in Excel, CSV or PDF (not scanned).
+   The layout is detected; "Read as", "Swap Dr / Cr" and "Choose columns" are there if it guesses wrong. If the party is also a
    customer, add the customer account too (tick the sheet). Transfers between the two cancel out.
 2. **Vendor's statement**: drop the vendor's PDF ledger(s) (Tally/Busy style) or Excel. Add all plants.
    Each file shows whether the lines read add up to the closing balance printed on the statement.
@@ -52,7 +54,7 @@ Checks tab has a link to forget them.
 **Letter tab**: a balance confirmation letter to the vendor listing the reconciling items, to copy into
 an email or open in the mail program.
 
-**Bulk reco** (button at the top): drop one FBL1N with many vendor accounts and all the vendors'
+**Bulk reco** (button at the top): drop one FBL1N with many vendor accounts (or Tally ledgers, one per file or sheet) and all the vendors'
 statements. Each statement is paired with an account by the account number in its file name, the vendor
 name, or common amounts (other plants of the same vendor follow). Reconcile all gives one line per vendor;
 Open loads a vendor into the main screen; Download all gives a Bulk Summary, All Open Items with ageing,
@@ -85,7 +87,7 @@ and one Summary sheet per vendor.
 Everything left becomes a reconciling item. Unmatched entries that repeat the same reference and amount
 are flagged as possible duplicates; our entries dated after the vendor statement's last date are shown
 separately; each item shows how many days old it is. Sign rule: balance per vendor (their Dr = we owe them)
-\+ Add − Less = balance per SAP, so the statement always closes to zero; the real check is that the
+\+ Add − Less = balance per our books, so the statement always closes to zero; the real check is that the
 vendor lines read agree with the vendor's printed closing balance.
 
 ## Files

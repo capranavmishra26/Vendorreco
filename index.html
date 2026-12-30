@@ -112,7 +112,7 @@ dialog .acts{display:flex;gap:10px;justify-content:flex-end;margin-top:12px;flex
 <body>
 <header class="bar">
   <svg class="logo" viewBox="0 0 64 64" aria-hidden="true"><rect width="64" height="64" rx="14" fill="#3b4fd8"/><path d="M14 20h22M14 30h16M14 40h22" stroke="#eef1ff" stroke-width="5" stroke-linecap="round"/><path d="M38 36l6 7 11-15" fill="none" stroke="#f7e463" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/></svg>
-  <div><h1>Vendor Reco</h1><p>SAP vendor ledger vs vendor's statement</p></div>
+  <div><h1>Vendor Reco</h1><p>Our books vs vendor's statement</p></div>
   <div class="grow"></div>
   <button class="btn small" id="bulkBtn" type="button" aria-expanded="false" aria-controls="bulk">Bulk reco</button>
   <button class="btn small" id="newBtn" type="button">New reco</button>
@@ -122,10 +122,10 @@ dialog .acts{display:flex;gap:10px;justify-content:flex-end;margin-top:12px;flex
 <main>
   <section class="steps" aria-label="Inputs">
     <div class="card">
-      <h2><span class="num">1</span>Our books (SAP)</h2>
+      <h2><span class="num">1</span>Our books</h2>
       <label class="drop" id="sapDrop">
-        <input type="file" id="sapFile" accept=".xlsx,.xls,.xlsm,.csv,.pdf" multiple>
-        <b>Drop the SAP vendor line items</b><br>FBL1N export, .xlsx / .xls / .csv / .pdf
+        <input type="file" id="sapFile" accept=".xlsx,.xls,.xlsm,.xlsb,.csv,.txt,.tsv,.ods,.pdf" multiple>
+        <b>Drop the vendor's ledger from our books</b><br>SAP (FBL1N), Tally, Busy or any other ledger, in Excel, CSV or PDF
       </label>
       <ul class="files" id="sapList"></ul>
       <p class="help">Add the customer account too when the party is also a customer: transfers between the two accounts cancel out.</p>
@@ -160,8 +160,8 @@ dialog .acts{display:flex;gap:10px;justify-content:flex-end;margin-top:12px;flex
     <div class="steps">
       <div>
         <label class="drop" id="bulkSapDrop">
-          <input type="file" id="bulkSapFile" accept=".xlsx,.xls,.xlsm,.csv" multiple>
-          <b>Drop the SAP FBL1N with all the vendors</b><br>one export with many vendor accounts
+          <input type="file" id="bulkSapFile" accept=".xlsx,.xls,.xlsm,.xlsb,.csv,.txt,.tsv,.ods,.pdf" multiple>
+          <b>Drop our books for all the vendors</b><br>one SAP FBL1N with many accounts, or Tally / Busy ledgers (one per file or sheet)
         </label>
         <ul class="files" id="bulkSapList"></ul>
       </div>
@@ -170,7 +170,7 @@ dialog .acts{display:flex;gap:10px;justify-content:flex-end;margin-top:12px;flex
           <input type="file" id="bulkVenFile" accept=".pdf,.xlsx,.xls,.xlsm,.csv" multiple>
           <b>Drop all the vendors' statements</b><br>PDF or Excel, one or more per vendor
         </label>
-        <p class="help">Each statement is paired with an SAP account by the account number in its file name, then by vendor name, then by matching amounts. Change the pairing below if needed.</p>
+        <p class="help">Each statement is paired with an account in our books by the account number in its file name, then by vendor name, then by matching amounts. Change the pairing below if needed.</p>
       </div>
     </div>
     <div class="scroll"><table id="bulkMap" class="stack"></table></div>
@@ -179,8 +179,8 @@ dialog .acts{display:flex;gap:10px;justify-content:flex-end;margin-top:12px;flex
   </section>
 
   <section class="empty" id="empty">
-    <div><h3>How it matches</h3><p>Invoice numbers (also with prefix / year dropped), PO and UTR numbers, then amounts (exact, rounding, net of TDS, TCS or GST) on the nearest date, then split and combined payments. Reversals and SAP clearing entries net off.</p></div>
-    <div><h3>What you get</h3><p>The Add / Less statement from the vendor's balance to ours, every SAP line with "As per Vendor", "Diff." and a remark, and an Excel file in the same layout.</p></div>
+    <div><h3>How it matches</h3><p>Invoice numbers (also with prefix / year dropped), PO and UTR numbers, then amounts (exact, rounding, net of TDS, TCS or GST) on the nearest date, then split and combined payments. Reversals and clearing entries net off.</p></div>
+    <div><h3>What you get</h3><p>The Add / Less statement from the vendor's balance to ours, every line of our books with "As per Vendor", "Diff." and a remark, and an Excel file in the same layout.</p></div>
     <div><h3>Stays on this computer</h3><p>Files are read inside Chrome. Nothing is uploaded anywhere.</p></div>
   </section>
 
@@ -224,6 +224,15 @@ dialog .acts{display:flex;gap:10px;justify-content:flex-end;margin-top:12px;flex
   <p class="help">Copy rows from Excel with columns in this order: Date, Particulars, Vch No, Debit, Credit (Vch Type optional as 6th). Debit = their invoice to us, Credit = our payment / their credit note.</p>
   <textarea id="pasteTxt" placeholder="05-06-2026	Sales	26-27/UP/072	3097500	"></textarea>
   <div class="acts"><button class="btn" type="button" id="pasteCancel">Cancel</button><button class="btn primary" type="button" id="pasteOk">Add lines</button></div>
+</dialog>
+
+<dialog id="colDlg" style="max-width:min(1100px,96vw);width:96vw">
+  <h3>Choose the columns</h3>
+  <p class="help">Above each column pick what it holds. Date is needed, and either Debit and Credit or one Amount column. In our books a vendor's invoice is Credit and our payment is Debit.</p>
+  <p><label>Header is in row <input id="colHead" type="number" min="1" step="1" style="width:6em"></label></p>
+  <div class="scroll" style="max-height:50vh;overflow:auto"><table id="colTbl"></table></div>
+  <p class="bad" id="colErr" role="alert"></p>
+  <div class="acts"><button class="btn" type="button" id="colCancel">Cancel</button><button class="btn primary" type="button" id="colOk">Use these columns</button></div>
 </dialog>
 
 <dialog id="installDlg">

@@ -50,6 +50,7 @@
     let s = String(v).trim().replace(/[₹\s]|Rs\.?|INR/gi, '');
     let neg = false;
     if (/^\(.*\)$/.test(s)) { neg = true; s = s.slice(1, -1); }
+    if (/^[\d,]+\.\d{2}-$/.test(s)) { neg = true; s = s.slice(0, -1); } // SAP text export: 1,234.00-
     s = s.replace(/(Dr|Cr)\.?$/i, '');
     if (s.startsWith('-') || s.startsWith('−')) { neg = !neg; s = s.slice(1); }
     s = s.replace(/,/g, '');
@@ -98,12 +99,13 @@
   const SAP_COLS = [
     ['account', /^account$|^vendor$|^supplier$|^vendor (code|no\.?|number)$/],
     ['name', /^name( 1)?$|^vendor name|^supplier name|^name of|^account name/],
-    ['docNo', /document ?(number|no)|^doc\.? ?no/],
-    ['docType', /document ?type|^doc\.? ?type|^type$/],
-    ['docDate', /document ?date|^doc\.? ?date/],
+    ['docNo', /document ?(number|no)|^doc\.? ?no|^journal entry( no\.?| number)?$/],
+    ['docType', /document ?type|^doc\.? ?type|^type$|^journal entry type/],
+    ['docDate', /document ?date|^doc\.? ?date|^journal entry date/],
     ['postDate', /posting ?date|^pstng/],
     ['sgl', /special ?g\/?l/],
-    ['amt', /amount in (local|lc)|amt in (local|lc)|^amount$/],
+    ['amt', /(amount|amt) in (local|lc|company|co\.? ?code)|^amount$/],
+    ['dc', /^(dr\.? ?\/ ?cr\.?|d\/c|debit ?\/ ?credit)( ind.*)?$/],
     ['wht', /withholding|^wht|tds amount/],
     ['clearing', /clearing ?doc/],
     ['text', /^text$|^item text/],
@@ -116,7 +118,8 @@
   function findSapHeader(rows) {
     for (let i = 0; i < Math.min(rows.length, 40); i++) {
       const cells = (rows[i] || []).map(c => String(c ?? '').trim().toLowerCase());
-      if (cells.some(c => /amount in (local|lc)|^amount$/.test(c)) && cells.some(c => /document/.test(c) || /posting/.test(c))) return i;
+      if (cells.some(c => /^debit(?! ?\/)|^dr\.?$/.test(c)) && cells.some(c => /^credit|^cr\.?$/.test(c))) continue; // a Dr / Cr ledger
+      if (cells.some(c => /(amount|amt) in (local|lc|company|co\.? ?code)|^amount$/.test(c)) && cells.some(c => /document|posting|journal entry/.test(c))) return i;
     }
     return -1;
   }
@@ -131,12 +134,17 @@
       for (const [k, re] of SAP_COLS) if (col[k] == null && re.test(t)) { col[k] = j; break; }
     });
     if (col.amt == null) { out.warnings.push('Amount column not found.'); return out; }
+    // a bare "Amount" without document types is not clearly SAP: parseBooks then also tries it as a ledger
+    out.sure = col.docType != null || !/^amount$/i.test(String(rows[h][col.amt]).trim());
     const g = (r, k) => (col[k] == null ? null : r[col[k]]);
+    // unsigned amounts with a Dr / Cr (S / H) column
+    const useDc = col.dc != null && !rows.slice(h + 1).some(r => (parseAmount((r || [])[col.amt]) || 0) < 0);
     let n = 0;
     for (let i = h + 1; i < rows.length; i++) {
       const r = rows[i] || [];
-      const amt = parseAmount(g(r, 'amt'));
+      let amt = parseAmount(g(r, 'amt'));
       if (amt == null) continue;
+      if (useDc && /^(c|h|cr\.?|credit)$/i.test(String(g(r, 'dc') ?? '').trim())) amt = -amt;
       const docNo = String(g(r, 'docNo') ?? '').trim();
       const docType = String(g(r, 'docType') ?? '').trim().toUpperCase();
       const ref = String(g(r, 'ref') ?? '').trim();
@@ -457,21 +465,24 @@
   }
 
   /* ---------- vendor ledger: spreadsheet ---------- */
-  function parseVendorRows(rows, fileName) {
+  function parseVendorRows(rows, fileName, fix) {
     const res = { file: fileName || '', lines: [], warnings: [], statedClosing: null, title: '', period: '' };
-    let h = -1, col = null;
+    // fix = { h, col }: header row and columns chosen by the user
+    let h = fix ? fix.h : -1, col = fix ? fix.col : null;
     for (let i = 0; i < Math.min(rows.length, 60) && h < 0; i++) {
       const c = {};
       (rows[i] || []).forEach((v, j) => {
         const s = String(v ?? '').trim().toLowerCase();
         if (!s) return;
-        if (c.date == null && /^(txn |transaction |voucher |vch |posting |doc |document |invoice |bill )?date$/.test(s)) c.date = j;
+        if (c.date == null && /^((txn|tran|trans|transaction|voucher|vch|posting|doc|document|invoice|inv|bill|entry|gl|accounting|value)\.? ?)?(date|dt\.?)$/.test(s)) c.date = j;
         else if (c.bal == null && /balance/.test(s)) c.bal = j;
-        else if (c.dr == null && (/^debit|\(dr\)|^dr\.?$|^charged|debit amount|withdrawal/.test(s))) c.dr = j;
-        else if (c.cr == null && (/^credit|\(cr\)|^cr\.?$|^paid|^received|credit amount|deposit/.test(s))) c.cr = j;
+        else if (c.side == null && /^(dr\.? ?\/ ?cr\.?|cr\.? ?\/ ?dr\.?|d\/c|debit ?\/ ?credit)( ind.*)?$/.test(s)) c.side = j;
+        else if (c.tds == null && /^tds|tax deducted|withholding/.test(s)) c.tds = j;
+        else if (c.dr == null && (/^debit|\(dr\.?\)|^dr\.?$|^dr\.? ?\(?(amount|amt|rs|inr|₹)|(amount|amt)\.? ?dr\.?$|^charged|debit amount|withdrawal/.test(s))) c.dr = j;
+        else if (c.cr == null && (/^credit(?! ?(note|period|days|limit))|\(cr\.?\)|^cr\.?$|^cr\.? ?\(?(amount|amt|rs|inr|₹)|(amount|amt)\.? ?cr\.?$|^paid|^received|credit amount|deposit/.test(s))) c.cr = j;
         else if (c.amt == null && /^amount|^amt/.test(s)) c.amt = j;
         else if (c.vtype == null && /type/.test(s)) c.vtype = j;
-        else if (c.vch == null && /vch|voucher|invoice|bill|ref|doc/.test(s)) c.vch = j;
+        else if (c.vch == null && /vch|voucher|invoice|bill|ref|doc/.test(s) && !/date|\bdt\b/.test(s)) c.vch = j;
         else if (c.part == null && /particular|narration|description|account|details|remark/.test(s)) c.part = j;
       });
       if (c.date != null && ((c.dr != null && c.cr != null) || c.amt != null)) {
@@ -482,30 +493,47 @@
         if (pj >= 0 && (c.part == null || /account/.test(low[c.part]))) c.part = pj;
         const ij = low.findIndex(s => /^(invoice|inv\.?|bill) ?(ref(erence)?|no\.?|number)$/.test(s));
         if (ij >= 0 && c.vch != null && ij !== c.vch && /^doc(ument)?\.? ?(no\.?|number)$/.test(low[c.vch])) { c.vch2 = c.vch; c.vch = ij; }
+        // our own books: the vendor's bill number stands in its own column next to our voucher number
+        const sj = low.findIndex((s, j) => j !== c.vch && j !== c.vch2 && !/date|type|amount|amt|value/.test(s) && /(supplier|vendor|party).*(inv|bill|ref)|^(inv|invoice|bill|ref|reference)\b\.? ?(no|num|ref|$)/.test(s));
+        if (sj >= 0) c.sref = sj;
         h = i; col = c;
       }
     }
     if (h < 0) { res.warnings.push('No header row with Date and Debit/Credit columns found.'); return finishVendor(res); }
     const g = (r, k) => (col[k] == null ? null : r[col[k]]);
-    let lastDate = null;
+    let lastDate = null, tallyClose = null, ended = false;
+    const mapped = new Set(Object.values(col));
     for (let i = h + 1; i < rows.length; i++) {
       const r = rows[i] || [];
-      const part = String(g(r, 'part') ?? '').trim();
+      let part = String(g(r, 'part') ?? '').trim();
+      // Tally's Excel puts "To" / "By" (or Dr / Cr) under Particulars and the account name in the next, untitled column
+      if (/^(to|by|dr|cr)\.?$/i.test(part)) {
+        const nm = [];
+        for (let j = col.part + 1; j < r.length && !mapped.has(j); j++) if (typeof r[j] === 'string' && r[j].trim()) nm.push(r[j].trim());
+        if (nm.length) part = nm.join(' ');
+      }
       const vch = String(g(r, 'vch') ?? '').trim() || String(g(r, 'vch2') ?? '').trim();
       const vtype = String(g(r, 'vtype') ?? '').trim();
       let dr = parseAmount(g(r, 'dr')), cr = parseAmount(g(r, 'cr'));
-      if (col.amt != null && dr == null && cr == null) { const a = parseAmount(g(r, 'amt')); if (a != null) { if (a >= 0) dr = a; else cr = -a; } }
+      if (col.amt != null && dr == null && cr == null) { const a = parseAmount(g(r, 'amt')); if (a != null) { const sd = String(g(r, 'side') ?? '').trim().toLowerCase(), cs = /^(d|s|dr\.?|debit)$/.test(sd) ? 'dr' : /^(c|h|cr\.?|credit)$/.test(sd) ? 'cr' : drcr(g(r, 'amt')); const x = cs === 'cr' ? -a : a; if (x >= 0) dr = x; else cr = -x; } }
       const all = (part + ' ' + vtype + ' ' + r.map(x => String(x ?? '')).join(' ')).toLowerCase();
       if (/closing bal/.test(all)) {
         // sign convention of a closing row varies by exporter; only a closing that names its side is taken
         const side = r.some(x => /^(debit|dr\.?)$/i.test(String(x ?? '').trim())) ? 1 : r.some(x => /^(credit|cr\.?)$/i.test(String(x ?? '').trim())) ? -1 : 0;
         const nums = r.map(x => (x instanceof Date ? null : parseAmount(x))).filter(x => x != null);
         if (side && nums.length) res.statedClosing = r2(side * Math.abs(nums[nums.length - 1]));
+        else if (!!dr !== !!cr) tallyClose = Math.abs(dr || cr);
+        ended = true;
         continue;
       }
       const bal = parseAmount(g(r, 'bal'));
       const isOpen = /opening/.test(all);
-      if (dr == null && cr == null && !(isOpen && bal != null)) continue;
+      if (dr == null && cr == null && !(isOpen && bal != null)) {
+        // narration / bill-wise detail printed under an entry
+        const lastL = res.lines[res.lines.length - 1];
+        if (lastL && !ended && parseDate(g(r, 'date')) == null) { const t = r.filter(x => typeof x === 'string' && x.trim()).join(' ').trim(); if (t) lastL.note = ((lastL.note || '') + ' ' + t).trim(); }
+        continue;
+      }
       if (/^(total|grand total|carried|brought)/i.test(part) || /^(total|grand total)$/i.test(String(r[0] ?? '').trim())) continue;
       const d = parseDate(g(r, 'date'));
       if (d == null && !isOpen && !part && !vch) continue;
@@ -515,7 +543,7 @@
       const doc = col.vch2 != null ? String(g(r, 'vch2') ?? '').trim() : '';
       const used = new Set(Object.values(col));
       const xref = r.filter((x, j) => !used.has(j) && typeof x === 'string').join(' ');
-      res.lines.push({ date, part: isOpen ? 'Opening Balance' : part, vtype, vch: vch === '—' || vch === '-' ? '' : vch, dr: dr || 0, cr: cr || 0, kind: isOpen ? 'opening' : '', bal, openOnlyBal: isOpen && dr == null && cr == null, doc, xref });
+      res.lines.push({ date, part: isOpen ? 'Opening Balance' : part, vtype, vch: vch === '—' || vch === '-' ? '' : vch, dr: dr || 0, cr: cr || 0, kind: isOpen ? 'opening' : '', bal, openOnlyBal: isOpen && dr == null && cr == null, doc, xref, sref: String(g(r, 'sref') ?? '').trim(), tds: Math.abs(parseAmount(g(r, 'tds')) || 0) });
     }
     // Running balance column: learn its sign (vendor's Dr = + or -) from consecutive rows,
     // then take an opening shown only as a balance, and the last balance as the stated closing.
@@ -532,6 +560,11 @@
       const lb = [...L].reverse().find(l => l.bal != null);
       if (lb) res.statedClosing = r2(k * lb.bal);
     } else if (L.some(l => l.openOnlyBal)) res.warnings.push('Opening balance is shown only as a balance and its Dr/Cr side could not be worked out: enter it on the Vendor lines tab.');
+    // a balancing "Closing Balance" row stands on the opposite side to the balance, so only its size is compared
+    if (res.statedClosing == null && tallyClose != null) {
+      const c = r2(L.reduce((a, l) => a + l.dr - l.cr, 0));
+      res.statedClosing = c < 0 ? -tallyClose : tallyClose;
+    }
     L.forEach(l => { delete l.bal; delete l.openOnlyBal; });
     return finishVendor(res);
   }
@@ -706,15 +739,137 @@
     return t;
   }
 
+  /* ---------- our books in any layout: SAP line items, a Dr / Cr ledger (Tally, Busy, other ERP), or invoices + payments ---------- */
+  // kind of an entry in our own ledger of the vendor; amt = Debit - Credit (invoice < 0, payment > 0)
+  function classifyBooks(l, amt) {
+    if (l.kind === 'opening') return 'opening';
+    const vt = String(l.vtype || '').trim().toLowerCase();
+    const t = (l.part + ' ' + (l.note || '')).toLowerCase();
+    const tds = /\btds\b|tax deducted|\b194 ?[a-z]\b|withholding/;
+    if (tds.test(vt)) return 'tds';
+    if (/debit ?note|dr\.? ?note|\bdrnt\b|d\/note|purc\w* ?ret|return/.test(vt)) return amt > 0 ? 'dn' : 'jvcr';
+    if (/credit ?note|cr\.? ?note|\bcrnt\b|c\/note/.test(vt)) return amt < 0 ? 'jvcr' : 'dn';
+    if (/^purc|purchase|^(inv|bill|expense)|invoice|^(re|kr)$/.test(vt)) return amt < 0 ? 'invoice' : 'dn';
+    if (/^sale/.test(vt)) return amt > 0 ? 'jvdr' : 'jvcr';
+    if (/payment|\bpymt\b|\bpmt\b|receipt|\brcpt\b|bank|contra|cash/.test(vt) || PAY_TYPES.has(vt.toUpperCase())) return amt > 0 ? 'payment' : 'payrev';
+    // journals, and ledgers without a voucher type: go by the text
+    if (tds.test(t)) return 'tds';
+    if (/debit ?note|purchase return/.test(t)) return amt > 0 ? 'dn' : 'jvcr';
+    if (PAY_HINT.test(t) && !/bank charge/.test(t)) return amt > 0 ? 'payment' : 'payrev';
+    if (amt < 0) return !vt || l.sref || /purchase|invoice|\bbill\b/.test(t) ? 'invoice' : 'jvcr';
+    return 'jvdr';
+  }
+  // bill numbers named in a narration or in Tally's bill-wise details ("New Ref SP/12", "Inv No. 123")
+  function billRefs(s) {
+    const out = [], re = /(?:new ref|agst\.? ?ref|\binv(?:oice)?\b\.?|\bbill\b)[\s.:#\-]*(?:(?:no|num|number)\b)?[\s.:#\-]*([a-z0-9][a-z0-9\/\-]*)/gi;
+    let m;
+    while ((m = re.exec(String(s || '')))) if (/\d/.test(m[1]) && parseDate(m[1]) == null) out.push(m[1]);
+    return out;
+  }
+
+  // a ledger as read by parseVendorPdf / parseVendorRows / parseVendorInvPay -> entries of our books
+  function booksFromLedger(p, opt) {
+    opt = opt || {};
+    const out = { file: p.file, entries: [], warnings: p.warnings.slice(), account: '', format: opt.format || 'ledger' };
+    // our invoice + payment lists are read with invoices as Dr: turn them round
+    let sg = opt.format === 'invpay' ? -1 : 1;
+    let right = 0, wrong = 0;
+    for (const l of p.lines) {
+      const t = ((l.vtype || '') + ' ' + (l.vtype ? '' : l.part)).toLowerCase(), v = sg * ((l.dr || 0) - (l.cr || 0));
+      const s = /debit|credit|return|note|sale/.test(t) ? 0 : /purc|invoice|\bbill/.test(t) ? -1 : /payment|pymt|\bpaid\b/.test(t) ? 1 : 0;
+      if (s && v && l.kind !== 'opening') { if (Math.sign(v) === s) right++; else wrong++; }
+    }
+    if (wrong > right && wrong >= 2) {
+      if (opt.signed) { sg = -sg; out.flipped = true; out.warnings.push('Invoices carry a plus sign in this file, so they were read as payable to the vendor.'); }
+      else if (!opt.swap) out.warnings.push('Purchases are on the Debit side and payments on the Credit side in this file. If it shows the account from the vendor\'s side, tick "Swap Dr / Cr" next to the file.');
+    }
+    if (opt.swap) sg = -sg;
+    p.lines.forEach((l, i) => {
+      const amt = r2(sg * ((l.dr || 0) - (l.cr || 0)));
+      const kind = classifyBooks(l, amt);
+      const vch = String(l.vch || '').trim(), text = (l.part + (l.note ? ' ' + l.note : '')).trim();
+      const pay = kind === 'payment' || kind === 'payrev' || kind === 'opening';
+      const named = pay ? [] : billRefs(text + ' ' + (l.xref || ''));
+      const sref = String(l.sref || '').trim();
+      const keys = [...new Set([sref, ...named, ...(sref || named.length ? [] : vch.split(/\s+/).filter(w => /\d/.test(w)))].filter(Boolean))];
+      const e = {
+        id: 'S' + (i + 1), src: 'sap', ledger: true, row: i + 1, account: '', name: '', docNo: vch, docType: l.vtype || '', docDate: l.date, postDate: l.date, date: l.date, sgl: '',
+        amt, wht: r2(l.tds || 0), clearing: '', text, ref: kind === 'opening' ? 'Opening' : sref || named[0] || vch, assign: '', keys, kind
+      };
+      // a plain running voucher number of ours is no proof on its own: it ties to a vendor bill only if the amounts agree
+      if (!sref && !named.length && /^\d+$/.test(vch)) e.weakRef = true;
+      out.entries.push(e);
+    });
+    out.computedClosing = r2(out.entries.reduce((a, e) => a + e.amt, 0));
+    if (p.statedClosing != null) out.statedClosing = r2(sg * p.statedClosing);
+    out.check = out.statedClosing == null ? 'none' : Math.abs(out.computedClosing - out.statedClosing) < 1 ? 'ok' : 'diff';
+    return out;
+  }
+
+  // name of the party whose ledger it is, from the lines printed above the table
+  function booksParty(texts) {
+    for (let i = 0; i < Math.min(texts.length, 25); i++) {
+      const t = String(texts[i] || '').trim();
+      let m;
+      if ((m = t.match(/^(?:ledger|account|party|vendor|supplier)(?: name)?\s*[:\-]\s*(.{3,80})$/i))) return m[1].replace(/\s+from\s+\d.*$/i, '').trim();
+      if (/^ledger( account)?$/i.test(t) && i) return String(texts[i - 1]).trim();
+    }
+    return '';
+  }
+
+  // src: { rows, pages, sheets }; opt: { mode: 'auto' | 'sap' | 'ledger' | 'invpay', swap, fix }
+  function parseBooks(src, fileName, opt) {
+    opt = opt || {};
+    const mode = opt.mode || 'auto', rows = src.rows || [];
+    const texts = src.pages && src.pages[0] ? groupRows(src.pages[0].items || []).map(r => r.map(t => t.s).join(' ')) : rows.slice(0, 25).map(r => (r || []).filter(x => typeof x === 'string' && x.trim()).join(' ').trim());
+    const done = r => { r.party = booksParty(texts.filter(Boolean)); return r; };
+    const asLedger = (p, r) => {
+      const signed = !p.lines.some(l => l.cr) || !p.lines.some(l => l.dr) || r;
+      return done(booksFromLedger(p, { swap: opt.swap, signed }));
+    };
+    const singleAmt = f => { // only one signed Amount column, no Debit / Credit columns
+      if (f) return f.col.dr == null && f.col.cr == null && f.col.side == null;
+      const hr = rows.slice(0, 60).find(r => { const c = (r || []).map(x => String(x ?? '').trim().toLowerCase()); return c.some(s => /date$/.test(s)) && c.some(s => /^(amount|amt|debit|dr\b)|\(dr/.test(s)); });
+      return !!hr && !hr.some(x => /debit|credit|\bdr\b|\bcr\b/i.test(String(x ?? '')));
+    };
+    if (opt.fix) return asLedger(parseVendorRows(rows, fileName, opt.fix), singleAmt(opt.fix));
+    const sap = mode === 'auto' || mode === 'sap' ? parseSapRows(rows, fileName) : null;
+    if (sap) { sap.format = 'sap'; if (opt.swap) sap.entries.forEach(e => { e.amt = -e.amt; }); }
+    if (mode === 'sap' || (sap && sap.entries.length && sap.sure)) return done(sap);
+    const cand = [];
+    if (mode !== 'invpay') {
+      if (src.pages) { const p = parseVendorPdf(src.pages, fileName); if (p.lines.length) cand.push(asLedger(p, false)); }
+      if (!cand.length || cand[0].entries.length < 2) { const p = parseVendorRows(rows, fileName); if (p.lines.length) cand.push(asLedger(p, singleAmt())); }
+    }
+    cand.sort((a, b) => b.entries.length - a.entries.length);
+    let best = cand[0];
+    if (mode === 'invpay' || mode === 'auto') {
+      const ip = parseVendorInvPay(src.sheets || [{ name: '', rows }], fileName);
+      if (ip.lines.length && (mode === 'invpay' || (!ip.ledgerLike && (!best || ip.lines.length > best.entries.length)))) best = done(booksFromLedger(ip, { swap: opt.swap, format: 'invpay' }));
+    }
+    if (sap && sap.entries.length && (!best || sap.entries.length > best.entries.length)) best = done(sap);
+    return best || done({ file: fileName || '', entries: [], account: '', format: mode === 'auto' ? 'ledger' : mode, warnings: ['The columns could not be recognised.'], check: 'none' });
+  }
+
   /* ---------- matching ---------- */
-  const NATURE = { invoice: 'inv', dn: 'pay', payment: 'pay', payrev: 'inv', jvdr: 'pay', jvcr: 'inv', opening: 'open' };
+  const NATURE = { invoice: 'inv', dn: 'pay', payment: 'pay', payrev: 'inv', jvdr: 'pay', jvcr: 'inv', tds: 'tds', opening: 'open' };
   const VNATURE = { invoice: 'inv', refund: 'inv', dn: 'inv', payment: 'pay', cn: 'pay', ourSale: 'pay', tds: 'tds', opening: 'open' };
   const VCAT = { invoice: 'V_INV', refund: 'V_REFUND', dn: 'V_DN', payment: 'V_PAY', cn: 'V_CN', ourSale: 'V_OURSALE', tds: 'TDS' };
-  const SCAT = { invoice: 'S_INV', payment: 'S_PAY', dn: 'S_DN', payrev: 'S_PAYREV', jvdr: 'S_JVDR', jvcr: 'S_JVCR' };
+  const SCAT = { invoice: 'S_INV', payment: 'S_PAY', dn: 'S_DN', payrev: 'S_PAYREV', jvdr: 'S_JVDR', jvcr: 'S_JVCR', tds: 'TDS' };
 
   // Several "our books" exports (e.g. vendor + customer account of the same party) become one list
   function mergeSap(list) {
+    // Ledgers of our books for successive years: the later one's opening already carries the earlier one
+    const late = [];
+    const span = s => { const d = s.entries.filter(e => e.kind !== 'opening' && e.date != null).map(e => e.date), o = s.entries.filter(e => e.kind === 'opening'); return { s, from: d.length ? Math.min(...d) : null, to: d.length ? Math.max(...d) : null, open: o.length ? r2(sumA(o)) : null, close: r2(sumA(s.entries)) }; };
+    const sp = list.filter(s => s.format === 'ledger').map(span);
+    for (const a of sp) {
+      const next = sp.filter(b => b !== a && a.to != null && b.from != null && a.to < b.from && (b.open != null || Math.abs(a.close) < 1)).sort((x, y) => x.from - y.from)[0];
+      if (next) late.push({ s: a.s, w: a.s.file + ' is an earlier year of our ledger: left out, as ' + next.s.file + ' carries it forward in its opening balance ' + inr(next.open || 0) + '.' + (Math.abs(a.close - (next.open || 0)) >= 1 ? ' Note: the earlier ledger closes at ' + inr(a.close) + ', which differs from that opening.' : '') });
+    }
+    list = list.filter(s => !late.some(x => x.s === s));
     const out = { file: list.map(s => s.file).join(', '), entries: [], warnings: [], account: list.map(s => s.account).filter(Boolean).join(', ') };
+    out.warnings.push(...late.map(x => x.w));
     let n = 0;
     for (const s of list) {
       out.warnings.push(...s.warnings.map(w => s.file + ': ' + w));
@@ -737,7 +892,7 @@
       for (const e of S0) {
         if (e.kind === 'opening') continue;
         if (Math.abs(e.amt) < 0.005) { clearing.add(e); continue; }
-        if (!e.docNo) continue;
+        if (!e.docNo || e.ledger) continue; // Tally numbers each voucher type separately: same number is not same document
         const k = e.docNo + '|' + (e.file || '');
         if (!byDoc.has(k)) byDoc.set(k, []);
         byDoc.get(k).push(e);
@@ -846,7 +1001,7 @@
     if (new Set(S.map(e => e.file)).size > 1) {
       for (const a of free(S)) {
         if (a.kind === 'opening' || a.m) continue;
-        const b = free(S).find(x => x !== a && x.file !== a.file && x.kind !== 'opening' && Math.abs(x.amt + a.amt) <= 0.005 && Math.abs((x.postDate ?? x.date) - (a.postDate ?? a.date)) <= 3);
+        const b = free(S).find(x => x !== a && x.file !== a.file && x.kind !== 'opening' && !(a.ledger && (a.kind === 'invoice' || x.kind === 'invoice')) && Math.abs(x.amt + a.amt) <= 0.005 && Math.abs((x.postDate ?? x.date) - (a.postDate ?? a.date)) <= 3);
         if (b) addMatch([a, b], [], 'internal');
       }
     }
@@ -860,12 +1015,12 @@
     const refCand = [];
     for (const e of free(S)) {
       if (e.kind === 'payment') continue;
-      const keys = [refKey(e.ref), refKey(e.assign)].filter(Boolean);
+      const keys = [...new Set([e.ref, e.assign, ...(e.keys || [])].map(refKey).filter(Boolean))];
       for (const k of keys) for (const l of vByKey.get(k) || []) {
         if (Math.sign(l.v) === Math.sign(e.amt)) continue;
         const res = e.amt + l.v, f = fits(res, e.wht);
         // a reference hit with a wildly different amount is more likely a reused number: require amounts within 50%
-        if (f < 0 && Math.abs(res) > 0.5 * Math.abs(e.amt)) continue;
+        if (f < 0 && (e.weakRef || Math.abs(res) > 0.5 * Math.abs(e.amt))) continue;
         refCand.push([(f >= 0 ? f : 10 + Math.abs(res) / 1e6) * 1000 + dd(e, l), e, l]);
       }
     }
@@ -878,7 +1033,7 @@
       const cand = [];
       for (const e of free(S)) {
         if (e.kind === 'payment' || e.kind === 'opening') continue;
-        const ts = new Set([tailNum(e.ref), tailNum(e.assign)].filter(Boolean));
+        const ts = new Set([e.ref, e.assign, ...(e.keys || [])].map(tailNum).filter(Boolean));
         if (!ts.size) continue;
         for (const l of free(V)) {
           if (l.kind === 'payment' || l.kind === 'tds' || l.kind === 'opening' || Math.sign(l.v) === Math.sign(e.amt)) continue;
@@ -1010,7 +1165,7 @@
         if (best) addMatch(gs, [best], 'group');
       }
     };
-    tryGroupS(groupBy(free(S).filter(e => e.kind !== 'opening' && e.docNo), e => e.docNo + '|' + Math.sign(e.amt)));
+    tryGroupS(groupBy(free(S).filter(e => e.kind !== 'opening' && e.docNo), e => e.docNo + '|' + (e.ledger ? e.docType + '|' + e.date + '|' : '') + Math.sign(e.amt)));
     tryGroupS(groupBy(free(S).filter(e => e.kind === 'payment'), e => (e.postDate ?? e.date) + '|pay'));
     const vGroups = groupBy(free(V).filter(l => l.kind !== 'opening'), l => l.date + '|' + l.kind);
     for (const [, g] of vGroups) {
@@ -1202,7 +1357,7 @@
       let cat = SCAT[e.kind] || (e.amt < 0 ? 'S_INV' : 'S_DN');
       const d = e.postDate ?? e.date;
       if (e.dupOf) cat = 'S_DUP';
-      else if (venEnd != null && d != null && d > venEnd && e.kind !== 'opening') { cat = AFTER[e.kind] || 'S_OTHER_AFTER'; e.after = true; }
+      else if (venEnd != null && d != null && d > venEnd && e.kind !== 'opening' && e.kind !== 'tds') { cat = AFTER[e.kind] || 'S_OTHER_AFTER'; e.after = true; }
       push(cat, -e.amt, { date: e.date, ref: e.ref, text: e.text, docNo: e.docNo, line: e });
     }
     for (const l of V) if (!l.m) push(l.dupOf ? 'V_DUP' : VCAT[l.kind] || (l.v > 0 ? 'V_INV' : 'V_CN'), -l.v, { date: l.date, ref: l.vch, text: l.part, line: l });
@@ -1338,7 +1493,7 @@
     return { add, less };
   }
 
-  const api = { mergeSap, parseDate, parseAmount, fmtDay, dayNum, dayParts, inr, refKey, parseSapRows, parseVendorPdf, parseVendorRows, pdfTableRows, parseVendorInvPay, invPayTotals, tailNum, idTokens, reconcile, statement, sapRemark, venRemark, CATS, classifyVendor, finishVendor };
+  const api = { mergeSap, parseBooks, parseDate, parseAmount, fmtDay, dayNum, dayParts, inr, refKey, parseSapRows, parseVendorPdf, parseVendorRows, pdfTableRows, parseVendorInvPay, invPayTotals, tailNum, idTokens, reconcile, statement, sapRemark, venRemark, CATS, classifyVendor, finishVendor };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   root.RecoEngine = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);
