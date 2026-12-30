@@ -58,10 +58,11 @@
     for (const f of files) {
       busy('Reading ' + f.name + ' ...');
       try {
-        const sheets = await readSheets(f);
+        // an SAP report printed / saved as PDF is turned into rows first
+        const sheets = isPdf(f) ? [{ name: 'PDF', rows: E.pdfTableRows(await readPdf(f)) }] : await readSheets(f);
         sheets.forEach(s => { s.n = E.parseSapRows(s.rows, f.name).entries.length; });
         const best = [...sheets].sort((a, b) => b.n - a.n)[0];
-        if (!best || !best.n) { flash('No SAP line items found in ' + f.name + '. The sheet needs a header row with "Document Number" and "Amount in Local Currency".'); continue; }
+        if (!best || !best.n) { flash('No SAP line items found in ' + f.name + '. It needs a header row with "Document Number" and "Amount in Local Currency".'); continue; }
         const src = { name: f.name, sheets, on: new Set([best.name]) };
         parseSap(src);
         st.sap.push(src);
@@ -79,7 +80,13 @@
   async function readVenFile(f) {
     if (isPdf(f)) {
       const pages = await readPdf(f);
-      return { name: f.name, type: 'pdf', parsed: tagLines(E.parseVendorPdf(pages, f.name)) };
+      let parsed = E.parseVendorPdf(pages, f.name);
+      // no Debit / Credit columns (e.g. the vendor's SAP customer statement with one signed Amount column): read it as a table
+      if (parsed.lines.length < 2) {
+        const alt = E.parseVendorRows(E.pdfTableRows(pages), f.name);
+        if (alt.lines.length > parsed.lines.length) parsed = alt;
+      }
+      return { name: f.name, type: 'pdf', parsed: tagLines(parsed) };
     }
     const sheets = await readSheets(f);
     const tries = sheets.map(s => ({ s, p: E.parseVendorRows(s.rows, f.name) })).sort((a, b) => b.p.lines.length - a.p.lines.length);
@@ -274,7 +281,7 @@
     if (isVen && l && l.tdsOf) return ['TDS', 't-tds'];
     if (!m) return ['Open', 't-open'];
     if (m.how === 'reversal') return ['Reversed', 't-mid'];
-    return { exact: ['Matched', 't-ok'], round: ['Rounding', 't-ok'], tds: ['TDS', 't-tds'], tcs: ['TCS', 't-tds'], gst: ['GST diff', 't-mid'], amtdiff: ['Differs', 't-mid'], opening: ['Opening', 't-mid'] }[m.type] || ['Matched', 't-ok'];
+    return { exact: ['Matched', 't-ok'], round: ['Rounding', 't-ok'], tds: ['TDS', 't-tds'], tcs: ['TCS', 't-tds'], gst: ['GST diff', 't-mid'], amtdiff: ['Differs', 't-mid'], netted: ['Nets off', 't-ok'], opening: ['Opening', 't-mid'] }[m.type] || ['Matched', 't-ok'];
   }
   function allocations(r) {
     const asPer = new Map();
@@ -313,6 +320,10 @@
     if (mi && mi.last && (mi.carried || mi.bf)) notes.push(['', 'Last reco of this vendor was as on ' + fd(mi.last.asOn) + '. ' + (mi.carried ? mi.carried + ' remark(s) / setting(s) carried forward (in yellow). ' : '') + (mi.bf ? mi.bf + ' item(s) still open from then, marked "b/f".' : '')]);
     if (r.stats.dupS || r.stats.dupV) notes.push(['err', 'Possible duplicate entries: ' + r.stats.dupS + ' in our books, ' + r.stats.dupV + ' in the vendor ledger (same reference and amount). See the Statement.']);
     if (r.stats.after) notes.push(['', r.stats.after + ' entr' + (r.stats.after === 1 ? 'y' : 'ies') + ' in our books are dated after the vendor statement ends (' + fd(r.venEnd) + '): shown separately on the Statement.']);
+    (r.stats.excluded.superseded || []).forEach(x => notes.push([Math.abs(x.closing - x.nextOpening) >= 1 ? 'err' : '',
+      x.file + (x.period ? ' (' + x.period + ')' : '') + ' is an earlier year of the same ledger: left out, as ' + x.next + ' carries it forward in its opening balance ' + inr(x.nextOpening) + '.' +
+      (Math.abs(x.closing - x.nextOpening) >= 1 ? ' Note: the earlier statement closes at ' + inr(x.closing) + ', which differs from that opening.' : '')]));
+    if (r.stats.excluded.intoOpening) notes.push(['', r.stats.excluded.intoOpening + ' SAP entr' + (r.stats.excluded.intoOpening === 1 ? 'y' : 'ies') + ' dated before the vendor statement starts are taken as part of our opening balance and compared with the vendor\'s opening.']);
     const clr = r.stats.excluded.clearing || [];
     if (clr.length) notes.push(['', clr.length + ' SAP clearing entr' + (clr.length === 1 ? 'y' : 'ies') + ' (net nil) left out of the reco: listed on the Checks tab.']);
     if (r.stats.excluded.sap || r.stats.excluded.ven) notes.push(['', 'Left out after the as-on date: ' + r.stats.excluded.sap + ' SAP and ' + r.stats.excluded.ven + ' vendor lines.']);
