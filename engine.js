@@ -1,13 +1,10 @@
-/* Customer Reco engine: parsing + matching. Pure JS, no dependencies.
-   Same matching logic as Vendor Reco, turned round for a customer account.
+/* Vendor Reco engine: parsing + matching. Pure JS, no dependencies.
    Sign conventions
-   - SAP (our books, customer ledger FBL5N / customer line items): A = Debit - Credit.
-     Our invoice > 0, receipt from customer < 0, our credit note < 0.
-   - Customer's ledger (their books, our account as their supplier): V = Debit - Credit.
-     Our invoice (their purchase) < 0, their payment to us > 0, their debit note / deduction > 0, TDS > 0.
-   - A matched pair has residual r = A + V (0 when it agrees).
-   - Reconciling item effect e = +(unmatched A | unmatched V | pair residual).
-     Balance per customer in our terms (-sum V, + = receivable) + sum e = balance per our books (sum A).
+   - SAP (our books, FBL1N): A = Amount in Local Currency. Credit (invoice) < 0, debit (payment) > 0.
+   - Vendor ledger (their books, our account): V = Debit - Credit. Their invoice > 0, our payment < 0.
+   - A matched pair has residual r = A + V (0 when it agrees; = TDS when we deducted TDS).
+   - Reconciling item effect e = -(unmatched A | unmatched V | pair residual).
+     Balance per vendor (sum V) + sum e = balance per our books in vendor terms (-sum A).
      e > 0 is shown under "Add", e < 0 under "Less". */
 (function (root) {
   'use strict';
@@ -32,7 +29,7 @@
     const s = String(v).trim();
     let m;
     if ((m = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/))) { const y = +m[1], mo = +m[2] - 1, d = +m[3]; return okYmd(y, mo, d) ? dayNum(y, mo, d) : null; }
-    if ((m = s.match(/^(\d{1,2})[-\/. ]+([A-Za-z]{3,9})[-\/. ,']*(\d{2,4})$/))) {
+    if ((m = s.match(/^(\d{1,2})[-\/. ]([A-Za-z]{3,9})[-\/. ,']*(\d{2,4})$/))) {
       const mo = MON[m[2].slice(0, 4).toLowerCase()] ?? MON[m[2].slice(0, 3).toLowerCase()];
       const y = fullYear(m[3]), d = +m[1];
       return mo != null && okYmd(y, mo, d) ? dayNum(y, mo, d) : null;
@@ -44,33 +41,6 @@
     }
     return null;
   }
-  // "Nov  4" / "4 Nov" (no year, as some accounting packages print it): month and day only
-  function parseMonthDay(v) {
-    if (v == null || typeof v !== 'string') return null;
-    const s = v.trim();
-    let m = s.match(/^([A-Za-z]{3,9})\.?\s+(\d{1,2})$/);
-    if (m) { const mo = MON[m[1].slice(0, 3).toLowerCase()]; return mo != null && +m[2] >= 1 && +m[2] <= 31 ? { m: mo, d: +m[2] } : null; }
-    m = s.match(/^(\d{1,2})[-\s]([A-Za-z]{3,9})$/);
-    if (m) { const mo = MON[m[2].slice(0, 3).toLowerCase()]; return mo != null && +m[1] >= 1 && +m[1] <= 31 ? { m: mo, d: +m[1] } : null; }
-    return null;
-  }
-  // give lines read without a year their year: from the statement period if printed, else the year that
-  // puts most of them inside our books' date range; the year moves on when the month goes back (Dec -> Jan)
-  function fillYears(res, range) {
-    const L = res.lines.filter(l => l.md);
-    if (!L.length) return res;
-    const seq = y0 => { let y = y0, pm = null; return L.map(l => { if (pm != null && l.md.m < pm - 1) y++; pm = l.md.m; return dayNum(y, l.md.m, l.md.d); }); };
-    let y0 = null;
-    if (res.periodStart != null) y0 = dayParts(res.periodStart).y + (L[0].md.m < dayParts(res.periodStart).m ? 1 : 0);
-    else if (range && range.min != null) {
-      const y1 = dayParts(range.min).y - 1, y2 = dayParts(range.max).y;
-      let best = -1;
-      for (let y = y1; y <= y2; y++) { const sc = seq(y).filter(d => d >= range.min - 31 && d <= range.max + 31).length; if (sc > best) { best = sc; y0 = y; } }
-    }
-    if (y0 == null) { const t = new Date(); y0 = t.getFullYear() - (L[0].md.m > t.getMonth() ? 1 : 0); }
-    seq(y0).forEach((d, i) => { L[i].date = d; });
-    return res;
-  }
 
   /* ---------- amounts ---------- */
   const AMT_RE = /^\(?-?(?:\d{1,3}(?:,\d{2,3})+|\d+)\.\d{1,2}\)?(?:\s*(?:Dr|Cr)\.?)?$|^\(?-?\d{1,3}(?:,\d{2,3})+\)?(?:\s*(?:Dr|Cr)\.?)?$/i;
@@ -80,17 +50,15 @@
     let s = String(v).trim().replace(/[₹\s]|Rs\.?|INR/gi, '');
     let neg = false;
     if (/^\(.*\)$/.test(s)) { neg = true; s = s.slice(1, -1); }
+    if (/^[\d,]+\.\d{2}-$/.test(s)) { neg = true; s = s.slice(0, -1); } // SAP text export: 1,234.00-
     s = s.replace(/(Dr|Cr)\.?$/i, '');
     if (s.startsWith('-') || s.startsWith('−')) { neg = !neg; s = s.slice(1); }
-    if (/^\(.*\)$/.test(s)) { neg = !neg; s = s.slice(1, -1); }
     s = s.replace(/,/g, '');
     if (!/^\d+(\.\d+)?$/.test(s)) return null;
     const n = parseFloat(s);
     return neg ? -n : n;
   }
   const drcr = s => { const m = String(s || '').match(/\b(Dr|Cr)\.?\s*$/i); return m ? m[1].toLowerCase() : null; };
-  // a balance printed with Dr / Cr: Dr = +, Cr = -
-  const balAmt = v => { const a = parseAmount(v); if (a == null) return null; const s = drcr(v); return s === 'cr' ? -Math.abs(a) : s === 'dr' ? Math.abs(a) : a; };
   const r2 = n => Math.round(n * 100) / 100;
 
   /* ---------- reference keys ---------- */
@@ -101,6 +69,7 @@
     const k = groups.map(g => (/^\d+$/.test(g) ? String(+g) : g)).join('|');
     return /\d/.test(k) && k.replace(/\|/g, '').length >= 3 ? k : '';
   }
+
   // last serial number in a reference, ignoring the financial year: "26-27/UP/072" and "UP072" both give "72"
   function tailNum(s) {
     if (s == null) return '';
@@ -109,18 +78,6 @@
     if (!runs) return '';
     const n = String(+runs[runs.length - 1]);
     return n.length >= 2 && n.length <= 8 ? n : '';
-  }
-  // our SAP document numbers (invoice 90xxxxxxxx / 93xxxxxxxx, credit note 97xxxxxxxx ...) quoted anywhere in a text,
-  // also glued to a prefix ("CP9000768055", "GRN#9001...")
-  function docKeys(s) {
-    const out = new Set();
-    if (s == null) return out;
-    for (const run of String(s).match(/\d{7,12}/g) || []) {
-      const x = run.replace(/^0+/, '');
-      if (x.length < 7 || /^(19|20)\d{6}$/.test(x)) continue; // a date written as yyyymmdd
-      out.add(x);
-    }
-    return out;
   }
   // numbers that tie two entries together whatever else differs: PO numbers, UTR / cheque / transaction numbers
   function idTokens(s) {
@@ -138,33 +95,31 @@
     return out;
   }
 
-  /* ---------- SAP customer line items (FBL5N export, or the Customer / Doc Type / Debit / Credit layout) ---------- */
+  /* ---------- SAP vendor line items (FBL1N export) ---------- */
   const SAP_COLS = [
-    ['account', /^account$|^customer$|^customer (code|no\.?|number)$|^cust\.? ?(code|no)/],
-    ['name', /^name( 1)?$|^customer name|^name of|^account name/],
-    ['docNo', /document ?(number|no)|^doc\.? ?no/],
-    ['docType', /document ?type|^doc\.? ?type|^type$/],
-    ['docDate', /document ?date|^doc\.? ?date/],
+    ['account', /^account$|^vendor$|^supplier$|^vendor (code|no\.?|number)$/],
+    ['name', /^name( 1)?$|^vendor name|^supplier name|^name of|^account name/],
+    ['docNo', /document ?(number|no)|^doc\.? ?no|^journal entry( no\.?| number)?$/],
+    ['docType', /document ?type|^doc\.? ?type|^type$|^journal entry type/],
+    ['docDate', /document ?date|^doc\.? ?date|^journal entry date/],
     ['postDate', /posting ?date|^pstng/],
     ['sgl', /special ?g\/?l/],
-    ['amt', /amount in (local|lc)|amt in (local|lc)|^amount$/],
-    ['debit', /^debit( amount)?$|^dr\.?( amount)?$|^debit \(lc\)$/],
-    ['credit', /^credit( amount)?$|^cr\.?( amount)?$|^credit \(lc\)$/],
+    ['amt', /(amount|amt) in (local|lc|company|co\.? ?code)|^amount$/],
+    ['dc', /^(dr\.? ?\/ ?cr\.?|d\/c|debit ?\/ ?credit)( ind.*)?$/],
     ['wht', /withholding|^wht|tds amount/],
     ['clearing', /clearing ?doc/],
-    ['text', /^text$|^item text|^particulars?$|^narration/],
+    ['text', /^text$|^item text/],
     ['ref', /^reference$|^ref\.?$|reference ?key/],
-    ['assign', /^assignment|^assinment/]
+    ['assign', /^assignment/]
   ];
-  const PAY_TYPES = new Set(['DZ', 'ZR', 'ZC', 'ZD', 'DY', 'ZB', 'KZ', 'ZP', 'ZV', 'AZ', 'ZA']);
-  const PAY_HINT = /payment|paid|receiv|receipt|advance|neft|rtgs|imps|cheque|chq|\bupi\b|bank|\bft\b|\btpt\b|transfer from/i;
-  const TDS_HINT = /\btds\b|26 ?as|tax deducted|194[a-z]?\b|withholding/i;
+  const PAY_TYPES = new Set(['KZ', 'ZP', 'ZV', 'AZ', 'ZA', 'KP', 'ZB']);
+  const PAY_HINT = /payment|paid|advance|neft|rtgs|imps|cheque|chq|\bupi\b|bank|wallet|recharge|vendor below/i;
 
   function findSapHeader(rows) {
     for (let i = 0; i < Math.min(rows.length, 40); i++) {
       const cells = (rows[i] || []).map(c => String(c ?? '').trim().toLowerCase());
-      const amt = cells.some(c => /amount in (local|lc)|^amount$/.test(c)) || (cells.some(c => /^debit/.test(c)) && cells.some(c => /^credit/.test(c)));
-      if (amt && cells.some(c => /document|^doc\.? ?(no|type)/.test(c) || /posting/.test(c))) return i;
+      if (cells.some(c => /^debit(?! ?\/)|^dr\.?$/.test(c)) && cells.some(c => /^credit|^cr\.?$/.test(c))) continue; // a Dr / Cr ledger
+      if (cells.some(c => /(amount|amt) in (local|lc|company|co\.? ?code)|^amount$/.test(c)) && cells.some(c => /document|posting|journal entry/.test(c))) return i;
     }
     return -1;
   }
@@ -172,89 +127,70 @@
   function parseSapRows(rows, fileName) {
     const out = { file: fileName || '', entries: [], warnings: [], account: '' };
     const h = findSapHeader(rows);
-    if (h < 0) { out.warnings.push('No SAP header row found (needs "Doc No" / "Document Number" and "Debit" + "Credit" or "Amount in Local Currency").'); return out; }
+    if (h < 0) { out.warnings.push('No SAP header row found (needs "Amount in Local Currency" and "Document Number" columns).'); return out; }
     const col = {};
     (rows[h] || []).forEach((c, j) => {
       const t = String(c ?? '').trim().toLowerCase();
       for (const [k, re] of SAP_COLS) if (col[k] == null && re.test(t)) { col[k] = j; break; }
     });
-    if (col.account == null && col.name != null && col.name > 0) col.account = col.name - 1; // unnamed first column holds the customer code
-    if (col.amt == null && (col.debit == null || col.credit == null)) { out.warnings.push('Amount column not found.'); return out; }
+    if (col.amt == null) { out.warnings.push('Amount column not found.'); return out; }
+    // a bare "Amount" without document types is not clearly SAP: parseBooks then also tries it as a ledger
+    out.sure = col.docType != null || !/^amount$/i.test(String(rows[h][col.amt]).trim());
     const g = (r, k) => (col[k] == null ? null : r[col[k]]);
+    // unsigned amounts with a Dr / Cr (S / H) column
+    const useDc = col.dc != null && !rows.slice(h + 1).some(r => (parseAmount((r || [])[col.amt]) || 0) < 0);
     let n = 0;
     for (let i = h + 1; i < rows.length; i++) {
       const r = rows[i] || [];
-      let amt;
-      if (col.amt != null) amt = parseAmount(g(r, 'amt'));
-      else {
-        const d = parseAmount(g(r, 'debit')), c = parseAmount(g(r, 'credit'));
-        amt = d == null && c == null ? null : Math.abs(d || 0) - Math.abs(c || 0);
-      }
+      let amt = parseAmount(g(r, 'amt'));
       if (amt == null) continue;
+      if (useDc && /^(c|h|cr\.?|credit)$/i.test(String(g(r, 'dc') ?? '').trim())) amt = -amt;
       const docNo = String(g(r, 'docNo') ?? '').trim();
       const docType = String(g(r, 'docType') ?? '').trim().toUpperCase();
       const ref = String(g(r, 'ref') ?? '').trim();
       const text = String(g(r, 'text') ?? '').trim();
       const docDate = parseDate(g(r, 'docDate')), postDate = parseDate(g(r, 'postDate'));
-      if (/^(total|grand total)/i.test(String(r[0] ?? '').trim()) || /^total$/i.test(docType)) continue;
-      const isOpening = docType === 'OB' || /opening/i.test(docNo + ' ' + ref + ' ' + text + ' ' + String(g(r, 'clearing') ?? '') + ' ' + String(g(r, 'docDate') ?? ''));
-      if (!isOpening && !docNo && !ref && !text && docDate == null && postDate == null) continue; // total row (also an FBL5N subtotal per document type)
+      const isOpening = /opening/i.test(docNo + ' ' + ref + ' ' + text + ' ' + String(g(r, 'clearing') ?? '') + ' ' + String(g(r, 'docDate') ?? ''));
+      if (!isOpening && !docNo && !docType && !ref && !text && docDate == null && postDate == null) continue; // total row
       if (!isOpening && !docNo && Math.abs(amt) < 0.005) continue; // helper rows with nil amount
-      if (!isOpening && docType && !/^[A-Z0-9]{2}$/.test(docType)) continue; // a second table pasted below (headings, notes)
-      const acct = String(g(r, 'account') ?? '').trim().replace(/^0+(?=\d)/, '');
-      if (acct && /^\d+$/.test(acct) && !out.account) out.account = acct;
+      const acct = String(g(r, 'account') ?? '').trim();
+      if (acct && !out.account) out.account = acct;
       const wht = Math.abs(parseAmount(g(r, 'wht')) || 0);
       const sgl = String(g(r, 'sgl') ?? '').trim().toUpperCase();
       const e = {
-        id: 'S' + (++n), src: 'sap', row: i + 1, account: /^\d+$/.test(acct) ? acct : '', name: String(g(r, 'name') ?? '').trim(), docNo, docType, docDate, postDate, sgl,
+        id: 'S' + (++n), src: 'sap', row: i + 1, account: acct, name: String(g(r, 'name') ?? '').trim(), docNo, docType, docDate, postDate, sgl,
         amt: r2(amt), wht: r2(wht), clearing: String(g(r, 'clearing') ?? '').trim(), text, ref, assign: String(g(r, 'assign') ?? '').trim()
       };
       e.date = e.docDate ?? e.postDate;
       if (isOpening) e.kind = 'opening';
-      else e.kind = sapKind(e);
+      else {
+        const pay = PAY_TYPES.has(docType) || (sgl && /^[AFM]$/.test(sgl)) || (/^(SA|AB|ZJ|ZG|KA)$/.test(docType) && PAY_HINT.test(text + ' ' + ref));
+        const jv = /^(SA|AB|ZJ|ZG|KA|ZT)$/.test(docType) && !pay;
+        if (amt < 0) e.kind = pay ? 'payrev' : jv ? 'jvcr' : 'invoice';
+        else e.kind = pay ? 'payment' : jv ? 'jvdr' : 'dn';
+      }
       out.entries.push(e);
     }
     if (!out.entries.length) out.warnings.push('No line items read below the header row.');
     return out;
   }
 
-  // invoice / dn (raise the receivable), payment (= receipt) / cn / tds (lower it), payrev (receipt reversed / refund), JVs
-  function sapKind(e) {
-    const t = e.text + ' ' + e.ref, dt = e.docType, amt = e.amt;
-    if (amt < 0 && TDS_HINT.test(t)) return 'tds';
-    const pay = PAY_TYPES.has(dt) || (e.sgl && /^[AFM]$/.test(e.sgl)) || (/^(SA|AB|ZJ|ZG|DA|ZT)$/.test(dt) && PAY_HINT.test(t));
-    if (amt < 0) {
-      if (pay) return 'payment';
-      if (dt === 'DG' || /^97\d{8}$/.test(e.docNo) || /credit ?note|\bc\.? ?n\b|claim|discount|rate diff|support|scheme|crate|leak|shortage|return/i.test(t)) return 'cn';
-      if (/^(RV|DR|DD)$/.test(dt)) return 'cn';
-      return 'jvcr';
-    }
-    if (pay) return 'payrev';
-    if (/^(SA|AB|ZJ|ZG|DA|ZT)$/.test(dt)) return /debit ?note|\bd\.? ?n\b|rate diff|crate/i.test(t) ? 'dn' : 'jvdr';
-    if (dt === 'DR' && !/^9[03]\d{8}$/.test(e.docNo) && /debit ?note|\bd\.? ?n\b|rate diff|crate|deduct/i.test(t)) return 'dn';
-    return 'invoice';
-  }
-
-  /* ---------- customer ledger: classification (their books, our account) ---------- */
-  function classifyCustomer(l) {
+  /* ---------- vendor ledger: classification ---------- */
+  function classifyVendor(l) {
     const t = (l.part + ' ' + l.vtype + ' ' + l.vch).toLowerCase();
     const vt = (l.vtype || '').toLowerCase();
     if (l.kind === 'opening') return 'opening';
     if (/\btds\b|tax deducted|194[a-z]?\b|withholding/.test(t)) return 'tds';
     // the voucher type, when present, is the most reliable signal
-    if (/debit ?note|dr\.? ?note|\bd\/n\b|credit ?memo|purchase return|\bprtn?\b/.test(vt)) return l.v > 0 ? 'dn' : 'cn';
-    if (/credit ?note|cr\.? ?note|\bc\/n\b/.test(vt)) return l.v < 0 ? 'cn' : 'dn';
-    if (/^(sale|sales)\b/.test(vt) && l.v > 0) return 'ourSale';
-    if (/^(purchase|pur\b|pur\.|pur jour|bill|invoice|gst invoice|ap invoice|grn|grr|mannual purchase|manual purchase)/.test(vt)) return l.v < 0 ? 'invoice' : 'dn';
-    if (/receipt|\brcpt\b|payment|\bpymt\b|bank|contra|outgoing|cash/.test(vt)) return l.v > 0 ? 'payment' : 'refund';
-    if (/debit ?note|dr\.? ?note|d\/n|\bdn\b|deduction|shortage|short supply|rate diff|claim|crate|discount|\bcd\b|penalty|damage|leakage|expiry|return|credit memo/.test(t)) return l.v > 0 ? 'dn' : 'cn';
-    // a journal in the customer's books debiting us (JE / JV) is a deduction unless it names a bank
-    if (/^(je|jv|journal|jour)\b/.test(vt) && !/bank|neft|rtgs|imps|cheque|chq|upi|utr/.test(t)) return l.v > 0 ? 'dn' : 'invoice';
-    if (/credit ?note|cr\.? ?note|c\/n|\bcn\b/.test(t)) return l.v < 0 ? 'cn' : 'dn';
-    if (/cheque|\bchq\b|neft|rtgs|imps|\bupi\b|bank|payment|paid|\butr\b|\bcash\b|outgoing/.test(t)) return l.v > 0 ? 'payment' : 'refund';
-    if (/bill|invoice|\binv\b|purchase|grn|grr/.test(t)) return l.v < 0 ? 'invoice' : 'dn';
-    if (l.v > 0) return /journal|\bjv\b|\bjour/.test(t) ? 'dn' : 'payment';
-    return 'invoice';
+    if (/credit ?note|cr\.? ?note|\bslrt\b|return/.test(vt)) return l.v > 0 ? 'dn' : 'cn';
+    if (/debit ?note|dr\.? ?note/.test(vt)) return l.v > 0 ? 'dn' : 'cn';
+    if (/^purchase/.test(vt) && l.v < 0) return 'ourSale';
+    if (/^(sale|sales|tax invoice|invoice|gst invoice|bill|purchase|mannual sales|manual sales)\b/.test(vt)) return l.v > 0 ? 'invoice' : 'cn';
+    if (/receipt|\brcpt\b|payment|\bpymt\b|bank|contra/.test(vt)) return l.v < 0 ? 'payment' : 'refund';
+    if (/credit ?note|cr\.? ?note|c\/note|\bslrt\b|sales return|rate diff|\bcn\b|\/cn\//.test(t)) return l.v > 0 ? 'dn' : 'cn';
+    if (/debit ?note|dr\.? ?note|\bdn\b/.test(t)) return l.v > 0 ? 'dn' : 'cn';
+    if (/receipt|\brcpt\b|bank|neft|rtgs|imps|cheque|\bchq\b|\bupi\b|payment|branch|\bcash\b/.test(t)) return l.v < 0 ? 'payment' : 'refund';
+    return l.v > 0 ? 'invoice' : 'cn';
   }
 
   function finishVendor(res) {
@@ -264,7 +200,7 @@
       l.id = 'V' + (++n);
       l.src = 'ven';
       l.file = res.file;
-      l.kind = l.kindSet || classifyCustomer(l);
+      l.kind = l.kindSet || classifyVendor(l);
     }
     const computed = r2(res.lines.reduce((s, l) => s + l.v, 0));
     res.computedClosing = computed;
@@ -273,7 +209,7 @@
     return res;
   }
 
-  /* ---------- customer ledger: PDF (positioned text) ---------- */
+  /* ---------- vendor ledger: PDF (positioned text) ---------- */
   // pages: [{ items: [{ s, x, y, w }] }], y measured from top of page
   function groupRows(items) {
     const its = items.filter(i => i.s && i.s.trim()).map(i => ({ s: i.s.trim(), x: i.x, y: i.y, x1: i.x + i.w }));
@@ -341,14 +277,19 @@
     return best;
   }
 
+  // One print covering several years: "Closing Balance" on 31 March, then "Opening Balance" of the same amount on
+  // 1 April. That opening only repeats what the lines above already add up to, so it is not an entry.
+  const carriesOn = (lines, dr, cr) => lines.length > 0 && Math.abs(lines.reduce((a, l) => a + (l.dr || 0) - (l.cr || 0), 0) - ((dr || 0) - (cr || 0))) < 1;
+
   const SKIP_ROW = /brought forward|carried (over|forward)|continued|^page \d|^total\b|grand total/i;
   const LEAD = /^(to|by|dr|cr)\.?\s+/i;
 
   function parseVendorPdf(pages, fileName) {
     const res = { file: fileName || '', lines: [], warnings: [], statedClosing: null, title: '', period: '' };
-    let cols = null, last = null, lastDate = null, headerSeen = false, openingFromText = null;
+    let cols = null, last = null, lastDate = null, headerSeen = false, openingFromText = null, nilTotal = false;
     pages.forEach((pg, pi) => {
       const rows = groupRows(pg.items || []);
+      // a page without its own header row continues the previous page's table
       let inTable = pi > 0 && !!cols && !rows.some(r => headerCols(r));
       for (const row of rows) {
         const hc = headerCols(row);
@@ -356,14 +297,15 @@
         const rowText = row.map(t => t.s).join(' ');
         if (!inTable) {
           let m;
-          if (!res.period && (m = rowText.match(/(\d{1,2}[-\/. ][A-Za-z0-9]{1,9}[-\/. ]\d{2,4})\s+to\s+(\d{1,2}[-\/. ][A-Za-z0-9]{1,9}[-\/. ]\d{2,4})/i))) res.period = m[1] + ' to ' + m[2];
+          if (!res.period && (m = rowText.match(/(\d{1,2}[-\/.][A-Za-z0-9]{1,9}[-\/.]\d{2,4})\s+to\s+(\d{1,2}[-\/.][A-Za-z0-9]{1,9}[-\/.]\d{2,4})/i))) res.period = m[1] + ' to ' + m[2];
           if ((m = rowText.match(/opening bal[a-z.]*\s*[=:]?\s*(?:rs\.?)?\s*([\d,]+\.\d{2})\s*(dr|cr)?/i))) {
             const a = parseAmount(m[1]);
             openingFromText = (m[2] || 'dr').toLowerCase() === 'cr' ? -a : a;
           }
-          if (pi === 0 && !res.title && rowText.length > 3 && !/^\[?\d|plot|road|gst|cin|pan|tan|tin|e-?mail|phone|ph\.|area|distt|pin|ledger account/i.test(rowText)) res.title = rowText.slice(0, 80);
+          if (pi === 0 && !res.title && rowText.length > 3 && !/^\[?\d|plot|road|gst|cin|pan|tan|tin|e-?mail|phone|ph\.|area|distt|pin/i.test(rowText)) res.title = rowText.slice(0, 80);
           continue;
         }
+        // closing line in free text (e.g. "Closing Bal. = Rs. 36,52,230.00 Dr")
         let m = rowText.match(/closing bal[a-z.]*\s*[=:]?\s*(?:rs\.?)?\s*([\d,]+\.\d{2})\s*(dr|cr)\b/i);
         if (m) { const a = parseAmount(m[1]); res.statedClosing = m[2].toLowerCase() === 'cr' ? -a : a; continue; }
         const cell = { date: [], part: [], vtype: [], vch: [] };
@@ -375,6 +317,7 @@
             if (k === 'debit') dr = (dr || 0) + a; else if (k === 'credit') cr = (cr || 0) + a; else if (k === 'balance') bal = t.s;
             continue;
           }
+          // a run that starts with a date in the left margin ("2-May-26 Dr Delhi Office") carries the date
           const partCol = cols.find(c => c.k === 'part');
           if (!cell.date.length && partCol && t.x < partCol.cx) {
             const w = t.s.split(/\s+/);
@@ -415,11 +358,13 @@
           }
           continue;
         }
-        if (!cell.date.length && !part && !cell.vch.length && !cell.vtype.length) continue; // column totals
+        if (!cell.date.length && !part && !cell.vch.length && !cell.vtype.length) { nilTotal = dr != null && cr != null && Math.abs(dr - cr) < 0.005; continue; } // column totals
         const date = cell.date.length ? cell.date[0] : lastDate;
         lastDate = date;
         const isOpen = /opening bal/i.test(part);
-        last = { date, part: isOpen ? 'Opening Balance' : part, vtype: cell.vtype.join(' '), vch: cell.vch.join(' '), dr: dr || 0, cr: cr || 0, kind: isOpen ? 'opening' : '', bal: bal || '', raw: rowText };
+        nilTotal = false;
+        if (isOpen && carriesOn(res.lines, dr, cr)) { res.statedClosing = null; last = null; continue; }
+        last = { date, part: isOpen ? 'Opening Balance' : part, vtype: cell.vtype.join(' '), vch: cell.vch.join(' '), dr: dr || 0, cr: cr || 0, kind: isOpen ? 'opening' : '', bal: bal || '' };
         res.lines.push(last);
       }
     });
@@ -428,105 +373,214 @@
     }
     if (res.statedClosing == null) {
       const lb = [...res.lines].reverse().find(l => l.bal && drcr(l.bal));
-      if (lb) res.statedClosing = balAmt(lb.bal);
+      if (lb) { const a = Math.abs(parseAmount(lb.bal)); res.statedClosing = drcr(lb.bal) === 'cr' ? -a : a; }
     }
+    // equal column totals and no closing line below the last entry: the account closes at nil
+    if (res.statedClosing == null && nilTotal && res.lines.length) res.statedClosing = 0;
     if (!headerSeen) res.warnings.push('No Debit/Credit header found. If this is a scanned PDF, enter the lines by hand or paste them from Excel.');
     res.lines.forEach(l => delete l.bal);
     return finishVendor(res);
   }
 
-  /* ---------- customer ledger: spreadsheet (Tally / Busy / SAP B1 / SAP FBL1N / hotel AP exports) ---------- */
-  function parseVendorRows(rows, fileName) {
+  /* ---------- recognised text (Tesseract blocks, k = pixels per PDF unit) -> the same positioned pieces a text PDF gives ---------- */
+  function ocrItems(blocks, k) {
+    const out = [];
+    const fix = s => {
+      s = s.replace(/^[|\[\]_]+|[|\[\]_]+$/g, '');
+      // Indian amounts whose separators were misread: "7.50,000.00", "7,50,000,00"
+      const m = s.match(/^(\(?-?)(\d{1,3}(?:[.,]\d{2,3})+)[.,](\d{2})(\)?)$/);
+      return m && /[.,]\d{3}$/.test(m[2]) ? m[1] + m[2].replace(/\./g, ',') + '.' + m[3] + m[4] : s;
+    };
+    for (const b of blocks || []) for (const p of b.paragraphs || []) for (const ln of p.lines || []) {
+      const ws = (ln.words || []).map(w => ({ s: fix(String(w.text || '').trim()), x: w.bbox.x0 / k, x1: w.bbox.x1 / k, y0: w.bbox.y0 / k, y1: w.bbox.y1 / k })).filter(w => /[A-Za-z0-9&]/.test(w.s));
+      let cur = null;
+      for (const w of ws) {
+        // words of one phrase stand close together; amounts and dates stay on their own
+        const solo = AMT_RE.test(w.s) || parseDate(w.s) != null;
+        if (cur && !solo && !cur.solo && w.x - cur.x1 < 6) { cur.s += ' ' + w.s; cur.x1 = w.x1; continue; }
+        cur = { s: w.s, x: w.x, x1: w.x1, y: (w.y0 + w.y1) / 2, solo };
+        out.push(cur);
+      }
+    }
+    return out.map(t => ({ s: t.s, x: t.x, y: t.y, w: t.x1 - t.x }));
+  }
+
+  /* ---------- a report printed to PDF (SAP line items, a ledger with one signed amount column ...) -> rows ----------
+     The header (often wrapped over 2-4 lines) sits right above the first line with a date and an amount.
+     Columns come from the header words; the borders between columns are the blank gutters in the data below. */
+  function pdfTableRows(pages) {
+    const rows = [];
+    let layout = null;
+    const amtLike = s => /^\(?-?\d[\d,]*(\.\d+)?\)?$/.test(s) && (/[,.]/.test(s) || /^-/.test(s));
+    const fixLabel = ps => ps.reduce((a, p) => (a && /^[a-z]{1,3}\.?$/.test(p) && /[a-z]$/i.test(a) ? a + p : a ? a + ' ' + p : p), '');
+    pages.forEach(pg => {
+      // "0.00 INR" printed as one piece: split the number from the currency code
+      const items = [];
+      for (const i of pg.items || []) {
+        const s = String(i.s || '').trim();
+        if (!s) continue;
+        const m = s.match(/^(\S+)\s+([A-Z]{3})$/);
+        if (m && amtLike(m[1]) || m && /^\d+(\.\d+)?$/.test(m[1])) {
+          const w1 = i.w * m[1].length / s.length;
+          items.push({ s: m[1], x: i.x, y: i.y, w: w1 }, { s: m[2], x: i.x + i.w - i.w * m[2].length / s.length, y: i.y, w: i.w * m[2].length / s.length });
+        } else items.push({ s, x: i.x, y: i.y, w: i.w });
+      }
+      const lines = groupRows(items);
+      const top = l => Math.min(...l.map(t => t.y)), bot = l => Math.max(...l.map(t => t.y));
+      const fd = lines.findIndex(l => l.some(t => parseDate(t.s) != null) && l.some(t => amtLike(t.s)));
+      let start = 0;
+      if (fd > 0) {
+        const hdr = [];
+        let edge = top(lines[fd]);
+        for (let k = fd - 1; k >= 0; k--) {
+          const gap = edge - bot(lines[k]);
+          if (gap > (hdr.length ? 4 : 8)) break;
+          hdr.unshift(...lines[k]); edge = top(lines[k]);
+        }
+        const words = hdr.map(t => t.s).join(' ').toLowerCase();
+        if (hdr.length >= 3 && /amount|debit|credit|\bamt\b/.test(words) && !hdr.some(t => amtLike(t.s))) {
+          // header columns: header pieces that overlap horizontally belong to one column
+          const cl = [];
+          for (const t of [...hdr].sort((a, b) => a.x - b.x)) {
+            const c = cl[cl.length - 1];
+            if (c && t.x <= c.x1 + 0.5) { c.p.push(t); c.x1 = Math.max(c.x1, t.x1); } else cl.push({ x: t.x, x1: t.x1, p: [t] });
+          }
+          const cols = cl.map(c => ({ label: fixLabel(c.p.sort((a, b) => a.y - b.y || a.x - b.x).map(t => t.s)), c: (c.x + c.x1) / 2, x: c.x, x1: c.x1 }));
+          // borders: the least-covered x between two header centres in the data lines of this page
+          const data = lines.slice(fd).filter(l => l.length >= 3);
+          const maxX = Math.max(...items.map(t => t.x + t.w), ...cols.map(c => c.c)) + 2;
+          const cov = new Array(Math.ceil(maxX * 2) + 2).fill(0);
+          for (const l of data) for (const t of l) for (let x = Math.floor(t.x * 2); x <= Math.ceil(t.x1 * 2); x++) if (x >= 0 && x < cov.length) cov[x]++;
+          const valley = (a, b) => {
+            let min = Infinity;
+            for (let x = a; x <= b; x++) min = Math.min(min, cov[x] ?? 0);
+            let best = null, run = null;
+            for (let x = a; x <= b + 1; x++) {
+              if (x <= b && (cov[x] ?? 0) === min) { if (run == null) run = x; }
+              else if (run != null) { if (!best || x - run > best[1] - best[0]) best = [run, x]; run = null; }
+            }
+            return best ? { min, at: (best[0] + best[1]) / 4 } : null;
+          };
+          for (let i = 0; i < cols.length - 1; i++) {
+            // first look between the two header labels, so a border never cuts through a header
+            const e = cols[i].x1 < cols[i + 1].x ? valley(Math.ceil(cols[i].x1 * 2), Math.floor(cols[i + 1].x * 2)) : null;
+            const w = valley(Math.ceil(cols[i].c * 2), Math.floor(cols[i + 1].c * 2));
+            const v = e && (e.min <= Math.max(1, data.length * 0.05) || !w || w.min >= e.min) ? e : w;
+            cols[i].hi = v ? v.at : (cols[i].c + cols[i + 1].c) / 2;
+          }
+          layout = cols;
+          rows.push(cols.map(c => c.label));
+          start = fd;
+        }
+      }
+      if (!layout) { lines.forEach(l => rows.push([l.map(t => t.s).join(' ')])); return; }
+      for (const l of lines.slice(start)) {
+        const cells = layout.map(() => null);
+        const colOf = cx => { const j = layout.findIndex(c => c.hi == null || cx < c.hi); return j < 0 ? layout.length - 1 : j; };
+        const put = (j, s) => { cells[j] = cells[j] == null ? s : cells[j] + ' ' + s; };
+        for (const t of l) {
+          // a piece holding several words that crosses a column border ("30-05-2026 A"): place word by word
+          const ws = t.s.split(/\s+/);
+          if (ws.length > 1 && colOf(t.x + 0.5) !== colOf(t.x1 - 0.5)) {
+            const per = (t.x1 - t.x) / t.s.length;
+            let pos = 0;
+            for (const w of ws) { const i0 = t.s.indexOf(w, pos); pos = i0 + w.length; put(colOf(t.x + per * (i0 + w.length / 2)), w); }
+            continue;
+          }
+          put(colOf((t.x + t.x1) / 2), t.s);
+        }
+        rows.push(cells);
+      }
+    });
+    return rows;
+  }
+
+  /* ---------- vendor ledger: spreadsheet ---------- */
+  function parseVendorRows(rows, fileName, fix) {
     const res = { file: fileName || '', lines: [], warnings: [], statedClosing: null, title: '', period: '' };
-    let h = -1, col = null;
+    // fix = { h, col }: header row and columns chosen by the user
+    let h = fix ? fix.h : -1, col = fix ? fix.col : null;
     for (let i = 0; i < Math.min(rows.length, 60) && h < 0; i++) {
       const c = {};
       (rows[i] || []).forEach((v, j) => {
-        const s = String(v ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
+        const s = String(v ?? '').trim().toLowerCase();
         if (!s) return;
-        if (c.date == null && /^(txn |transaction |voucher |vch |posting |doc\.? |document |invoice |bill |entry )?date$|^ap_date_trn$/.test(s)) c.date = j;
-        else if (/cumulative|running|closing bal/.test(s) && c.balRun == null) c.balRun = j;
-        else if (c.bal == null && /balance/.test(s) && !/due|remaining/.test(s)) c.bal = j;
-        else if (c.dr == null && (/^debit|\(dr\)|^dr\.?$|^charged|debit amount|withdrawal|^ws_debit$/.test(s))) c.dr = j;
-        else if (c.cr == null && (/^credit|\(cr\)|^cr\.?$|^paid|^received|credit amount|deposit|^ws_credit$/.test(s))) c.cr = j;
-        else if (c.amt == null && /^amount|^amt|^ap_amount$/.test(s)) c.amt = j;
-        else if (c.vtype == null && /type|^origin$/.test(s)) c.vtype = j;
-        else if (c.vch == null && /vch|voucher|invoice|bill|^ref|doc|^origin no/.test(s)) c.vch = j;
-        else if (c.part == null && /particular|narration|description|details|remark|^text$|^ap_particulars$/.test(s)) c.part = j;
+        if (c.date == null && /^((txn|tran|trans|transaction|voucher|vch|posting|doc|document|invoice|inv|bill|entry|gl|accounting|value)\.? ?)?(date|dt\.?)$/.test(s)) c.date = j;
+        else if (c.bal == null && /balance/.test(s)) c.bal = j;
+        else if (c.side == null && /^(dr\.? ?\/ ?cr\.?|cr\.? ?\/ ?dr\.?|d\/c|debit ?\/ ?credit)( ind.*)?$/.test(s)) c.side = j;
+        else if (c.tds == null && /^tds|tax deducted|withholding/.test(s)) c.tds = j;
+        else if (c.dr == null && (/^debit|\(dr\.?\)|^dr\.?$|^dr\.? ?\(?(amount|amt|rs|inr|₹)|(amount|amt)\.? ?dr\.?$|^charged|debit amount|withdrawal/.test(s))) c.dr = j;
+        else if (c.cr == null && (/^credit(?! ?(note|period|days|limit))|\(cr\.?\)|^cr\.?$|^cr\.? ?\(?(amount|amt|rs|inr|₹)|(amount|amt)\.? ?cr\.?$|^paid|^received|credit amount|deposit/.test(s))) c.cr = j;
+        else if (c.amt == null && /^amount|^amt/.test(s)) c.amt = j;
+        else if (c.vtype == null && /type/.test(s)) c.vtype = j;
+        else if (c.vch == null && /vch|voucher|invoice|bill|ref|doc/.test(s) && !/date|\bdt\b/.test(s)) c.vch = j;
+        else if (c.part == null && /particular|narration|description|account|details|remark/.test(s)) c.part = j;
       });
-      if (c.balRun != null) c.bal = c.balRun;
-      if (c.date != null && ((c.dr != null && c.cr != null) || c.amt != null)) { h = i; col = c; }
+      if (c.date != null && ((c.dr != null && c.cr != null) || c.amt != null)) {
+        // SAP-style customer statements: "Concept"/"Text" describes the entry better than an account code column,
+        // and the invoice reference (vendor's bill no.) beats their internal document number, which stays as a fallback
+        const low = (rows[i] || []).map(v => String(v ?? '').trim().toLowerCase());
+        const pj = low.findIndex(s => /^(particulars?|narration|concept|description|details|text)$/.test(s));
+        if (pj >= 0 && (c.part == null || /account/.test(low[c.part]))) c.part = pj;
+        const ij = low.findIndex(s => /^(invoice|inv\.?|bill) ?(ref(erence)?|no\.?|number)$/.test(s));
+        if (ij >= 0 && c.vch != null && ij !== c.vch && /^doc(ument)?\.? ?(no\.?|number)$/.test(low[c.vch])) { c.vch2 = c.vch; c.vch = ij; }
+        // our own books: the vendor's bill number stands in its own column next to our voucher number
+        const sj = low.findIndex((s, j) => j !== c.vch && j !== c.vch2 && !/date|type|amount|amt|value/.test(s) && /(supplier|vendor|party).*(inv|bill|ref)|^(inv|invoice|bill|ref|reference)\b\.? ?(no|num|ref|$)/.test(s));
+        if (sj >= 0) c.sref = sj;
+        h = i; col = c;
+      }
     }
     if (h < 0) { res.warnings.push('No header row with Date and Debit/Credit columns found.'); return finishVendor(res); }
-    // statement period printed above the table ("01-04-2026 - 23-09-2026", "1-Apr-21 to 2-Sep-26")
-    for (let i = 0; i < h; i++) {
-      const t = (rows[i] || []).map(x => String(x ?? '')).join(' ');
-      const m = t.match(/(\d{1,2}[-\/. ][A-Za-z0-9]{1,9}[-\/. ]\d{2,4})\s*(?:to|-|–)\s*(\d{1,2}[-\/. ][A-Za-z0-9]{1,9}[-\/. ]\d{2,4})/i);
-      if (m && parseDate(m[1]) != null) { res.period = m[1] + ' to ' + m[2]; res.periodStart = parseDate(m[1]); break; }
-      if (!res.title && t.trim().length > 3 && !/\d{4,}/.test(t)) res.title = t.trim().replace(/\s+/g, ' ').slice(0, 80);
-    }
     const g = (r, k) => (col[k] == null ? null : r[col[k]]);
-    // a PDF converted to Excel can pack several ledger lines into one row, the cells broken by line feeds: split them again
-    const body = [];
-    let split = 0;
+    let lastDate = null, tallyClose = null, ended = false;
+    const mapped = new Set(Object.values(col));
     for (let i = h + 1; i < rows.length; i++) {
       const r = rows[i] || [];
-      const parts = c => (typeof c === 'string' && /\n/.test(c) ? c.split(/\r?\n/).map(x => x.trim()).filter(Boolean) : null);
-      const pp = parts(g(r, 'part'));
-      if (!pp || pp.length < 2) { body.push(r); continue; }
-      const drs = parts(g(r, 'dr')) || (g(r, 'dr') != null ? [g(r, 'dr')] : []);
-      const crs = parts(g(r, 'cr')) || (g(r, 'cr') != null ? [g(r, 'cr')] : []);
-      const dates = parts(g(r, 'date')) || (g(r, 'date') != null ? [g(r, 'date')] : []);
-      // each line goes to the side its text says: a payment / debit note is a debit in the customer's books, our bill a credit
-      const side = t => (/cheque|chq|neft|rtgs|imps|upi|bank|payment|paid|d\/n|debit note|tds|receipt/i.test(t) ? 'dr' : /bill|invoice|inv\b|purchase|c\/n|credit note/i.test(t) ? 'cr' : null);
-      const sides = pp.map(side);
-      if (sides.some(x => !x) || sides.filter(x => x === 'dr').length !== drs.length || sides.filter(x => x === 'cr').length !== crs.length) { body.push(r); continue; }
-      let di = 0, ci = 0, k = 0, curDate = dates[0] ?? null;
-      pp.forEach((t, j) => {
-        const emb = t.match(/\bdt\.?\s*(\d{1,2}[-\/.]\d{1,2}[-\/.]\d{2,4})/i);
-        if (emb && parseDate(emb[1]) != null) curDate = emb[1];
-        else if (j > 0 && dates.length > 1 && k + 1 < dates.length && sides[j] === sides[0] && sides[j - 1] !== sides[j]) curDate = dates[++k];
-        const nr = r.slice();
-        nr[col.part] = t; nr[col.date] = curDate;
-        nr[col.dr] = sides[j] === 'dr' ? drs[di++] : null; nr[col.cr] = sides[j] === 'cr' ? crs[ci++] : null;
-        if (col.bal != null) nr[col.bal] = null; // which split line a packed balance belongs to cannot be told
-        body.push(nr);
-      });
-      split++;
-    }
-    if (split) res.warnings.push(split + ' row(s) holding several ledger lines (PDF converted to Excel) were split into separate lines. Check the Customer lines tab.');
-    let lastDate = null, lastMd = null;
-    for (let i = 0; i < body.length; i++) {
-      const r = body[i] || [];
-      const part = String(g(r, 'part') ?? '').trim();
-      const vch = String(g(r, 'vch') ?? '').trim();
+      let part = String(g(r, 'part') ?? '').trim();
+      // Tally's Excel puts "To" / "By" (or Dr / Cr) under Particulars and the account name in the next, untitled column
+      if (/^(to|by|dr|cr)\.?$/i.test(part)) {
+        const nm = [];
+        for (let j = col.part + 1; j < r.length && !mapped.has(j); j++) if (typeof r[j] === 'string' && r[j].trim()) nm.push(r[j].trim());
+        if (nm.length) part = nm.join(' ');
+      }
+      const vch = String(g(r, 'vch') ?? '').trim() || String(g(r, 'vch2') ?? '').trim();
       const vtype = String(g(r, 'vtype') ?? '').trim();
       let dr = parseAmount(g(r, 'dr')), cr = parseAmount(g(r, 'cr'));
-      if (dr != null && dr < 0 && !cr) { cr = -dr; dr = null; }
-      if (cr != null && cr < 0 && !dr) { dr = -cr; cr = null; }
-      if (col.amt != null && !dr && !cr) { const a = parseAmount(g(r, 'amt')); if (a != null) { if (a >= 0) { dr = a; cr = null; } else { cr = -a; dr = null; } } }
-      const cellsTxt = r.map(x => (x instanceof Date ? '' : String(x ?? '')));
-      const all = (part + ' ' + vtype + ' ' + cellsTxt.join(' ')).toLowerCase();
-      if (/closing bal/.test(all)) continue; // sign convention of a closing row varies by exporter; the running balance is used instead
-      const bal = balAmt(g(r, 'bal'));
-      const isOpen = /opening/.test(all) || /^ob$/i.test(vtype);
-      if (!dr && !cr && !(isOpen && bal != null)) continue;
+      if (col.amt != null && dr == null && cr == null) { const a = parseAmount(g(r, 'amt')); if (a != null) { const sd = String(g(r, 'side') ?? '').trim().toLowerCase(), cs = /^(d|s|dr\.?|debit)$/.test(sd) ? 'dr' : /^(c|h|cr\.?|credit)$/.test(sd) ? 'cr' : drcr(g(r, 'amt')); const x = cs === 'cr' ? -a : a; if (x >= 0) dr = x; else cr = -x; } }
+      const all = (part + ' ' + vtype + ' ' + r.map(x => String(x ?? '')).join(' ')).toLowerCase();
+      if (/closing bal/.test(all)) {
+        // sign convention of a closing row varies by exporter; only a closing that names its side is taken
+        const side = r.some(x => /^(debit|dr\.?)$/i.test(String(x ?? '').trim())) ? 1 : r.some(x => /^(credit|cr\.?)$/i.test(String(x ?? '').trim())) ? -1 : 0;
+        const nums = r.map(x => (x instanceof Date ? null : parseAmount(x))).filter(x => x != null);
+        if (side && nums.length) res.statedClosing = r2(side * Math.abs(nums[nums.length - 1]));
+        else if (!!dr !== !!cr) tallyClose = Math.abs(dr || cr);
+        ended = true;
+        continue;
+      }
+      const bal = parseAmount(g(r, 'bal'));
+      const isOpen = /opening/.test(all);
+      if (dr == null && cr == null && !(isOpen && bal != null)) {
+        // narration / bill-wise detail printed under an entry
+        const lastL = res.lines[res.lines.length - 1];
+        if (lastL && !ended && parseDate(g(r, 'date')) == null) { const t = r.filter(x => typeof x === 'string' && x.trim()).join(' ').trim(); if (t) lastL.note = ((lastL.note || '') + ' ' + t).trim(); }
+        continue;
+      }
       if (/^(total|grand total|carried|brought)/i.test(part) || /^(total|grand total)$/i.test(String(r[0] ?? '').trim())) continue;
-      const rawDate = g(r, 'date');
-      let d = parseDate(rawDate), md = null;
-      // a date followed by other text in the same cell ("28-Jan-23  By", "05/06/2026 Purchase")
-      if (d == null && typeof rawDate === 'string') d = parseDate(rawDate.trim().split(/\s+/)[0]);
-      if (d == null) md = parseMonthDay(rawDate);
-      if (d == null && !md && !isOpen && !part && !vch) continue;
-      if (md) lastMd = md; else if (d != null) lastMd = null;
-      const date = d ?? (md || lastMd ? null : lastDate);
-      if (d != null) lastDate = d;
-      res.lines.push({ date, md: d == null ? (md || lastMd) : null, part: isOpen ? 'Opening Balance' : part, vtype, vch: vch === '—' || vch === '-' ? '' : vch, dr: dr || 0, cr: cr || 0, kind: isOpen ? 'opening' : '', bal, balDrCr: !!drcr(g(r, 'bal')), openOnlyBal: isOpen && !dr && !cr, raw: cellsTxt.filter(Boolean).join(' ') });
+      const d = parseDate(g(r, 'date'));
+      if (d == null && !isOpen && !part && !vch) continue;
+      const date = d ?? lastDate;
+      lastDate = date;
+      if (isOpen && ended && (dr != null || cr != null) && carriesOn(res.lines, dr, cr)) { res.statedClosing = null; tallyClose = null; ended = false; continue; }
+      // the vendor's own document number, and the text of the other columns (e.g. a credit note naming the invoice it cancels)
+      const doc = col.vch2 != null ? String(g(r, 'vch2') ?? '').trim() : '';
+      const used = new Set(Object.values(col));
+      const xref = r.filter((x, j) => !used.has(j) && typeof x === 'string').join(' ');
+      res.lines.push({ date, part: isOpen ? 'Opening Balance' : part, vtype, vch: vch === '—' || vch === '-' ? '' : vch, dr: dr || 0, cr: cr || 0, kind: isOpen ? 'opening' : '', bal, openOnlyBal: isOpen && dr == null && cr == null, doc, xref, sref: String(g(r, 'sref') ?? '').trim(), tds: Math.abs(parseAmount(g(r, 'tds')) || 0) });
     }
-    // Running balance column: learn its sign (customer's Dr = + or -) from consecutive rows,
+    // Running balance column: learn its sign (vendor's Dr = + or -) from consecutive rows,
     // then take an opening shown only as a balance, and the last balance as the stated closing.
     const L = res.lines;
-    let k = L.some(l => l.balDrCr) ? 1 : 0; // balances printed with Dr / Cr
+    let k = 0;
     for (let i = 1; i < L.length && !k; i++) {
       if (L[i].bal == null || L[i - 1].bal == null || L[i].openOnlyBal) continue;
       const v = L[i].dr - L[i].cr, step = L[i].bal - L[i - 1].bal;
@@ -537,54 +591,30 @@
       for (const l of L) if (l.openOnlyBal) { const x = k * l.bal; l.dr = x > 0 ? x : 0; l.cr = x < 0 ? -x : 0; }
       const lb = [...L].reverse().find(l => l.bal != null);
       if (lb) res.statedClosing = r2(k * lb.bal);
-      // the running balance jumping by more than the entries between (an entry the customer did not print, e.g. at year end)
-      let prev = null, acc = 0;
-      const jumps = [];
-      for (let i = 0; i < L.length; i++) {
-        const l = L[i];
-        acc += l.dr - l.cr;
-        if (l.bal == null || l.openOnlyBal) continue;
-        if (prev != null) {
-          const jump = r2(k * l.bal - (prev + acc));
-          if (Math.abs(jump) >= 1) jumps.push({ i, jump, l });
-        }
-        prev = k * l.bal; acc = 0;
-      }
-      const where = l => (l.date != null ? fmtDay(l.date) : l.md ? l.md.d + '/' + (l.md.m + 1) : 'one line');
-      if (jumps.length && jumps.length <= 3) {
-        // each jump becomes a line of its own, so the lines add up to the printed closing and the gap shows on the reco
-        for (const j of jumps.reverse()) {
-          L.splice(j.i, 0, { date: j.l.date, md: j.l.md, part: 'Balance jump in customer ledger without a printed entry', vtype: 'Jump', vch: '', dr: j.jump > 0 ? j.jump : 0, cr: j.jump < 0 ? -j.jump : 0, kind: '', kindSet: 'jump' });
-          res.warnings.push('Running balance jumps by ' + inr(Math.abs(j.jump)) + (j.jump < 0 ? ' Cr' : ' Dr') + ' around ' + where(j.l) + ' without an entry for it: shown as a separate item. Ask the customer what this entry is.');
-        }
-      } else if (jumps.length) res.warnings.push('Running balance does not follow the entries at ' + jumps.length + ' places (first around ' + where(jumps[0].l) + '): check the Customer lines tab.');
-      // no opening line, but the running balance after the first entry shows one: opening = balance - that entry
-      const f = L.find(l => l.bal != null);
-      if (!L.some(l => l.kind === 'opening') && f) {
-        const upto = L.slice(0, L.indexOf(f) + 1).reduce((a, l) => a + l.dr - l.cr, 0);
-        const x = r2(k * f.bal - upto);
-        if (Math.abs(x) >= 0.01) L.unshift({ date: L[0].date, md: L[0].md, part: 'Opening Balance (worked out from the running balance)', vtype: '', vch: '', dr: x > 0 ? x : 0, cr: x < 0 ? -x : 0, kind: 'opening' });
-      }
-    } else if (L.some(l => l.openOnlyBal)) res.warnings.push('Opening balance is shown only as a balance and its Dr/Cr side could not be worked out: enter it on the Customer lines tab.');
-    L.forEach(l => { delete l.bal; delete l.openOnlyBal; delete l.balDrCr; if (!l.md) delete l.md; });
-    if (L.some(l => l.md)) res.warnings.push('Dates on this statement have no year: the year was worked out from ' + (res.periodStart != null ? 'the period printed on it' : 'our books') + '. Check the Customer lines tab.');
+    } else if (L.some(l => l.openOnlyBal)) res.warnings.push('Opening balance is shown only as a balance and its Dr/Cr side could not be worked out: enter it on the Vendor lines tab.');
+    // a balancing "Closing Balance" row stands on the opposite side to the balance, so only its size is compared
+    if (res.statedClosing == null && tallyClose != null) {
+      const c = r2(L.reduce((a, l) => a + l.dr - l.cr, 0));
+      res.statedClosing = c < 0 ? -tallyClose : tallyClose;
+    }
+    L.forEach(l => { delete l.bal; delete l.openOnlyBal; });
     return finishVendor(res);
   }
 
-  /* ---------- customer statement: list of invoices + list of payments made (no running balance) ----------
-     A customer's sheet of our invoices and their payments (hotel / retail AP reports): invoice table(s) and payment
-     table(s), stacked, side by side, on separate sheets, or one row per invoice with an invoice amount and a paid amount.
-     The customer's closing is the balancing figure: opening + invoices - payments - deductions. */
+  /* ---------- vendor statement: list of invoices + list of payments received (no running balance) ----------
+     A hand-kept vendor sheet: invoice table(s) and payment table(s), on one sheet (stacked or side by side),
+     on separate sheets, or as one table with an invoice amount column and a payment received column.
+     The vendor's closing is the balancing figure: opening + invoices - payments received. */
   const IP_DATE = /date|\bdt\b\.?|\bdated\b/;
-  const IP_REF = /inv(oice)?\.? ?(no|num|#|id)|bill ?(no|num|#)|vch|voucher|ref|utr|cheque|chq|\bdoc|txn|transaction|instrument|payment id|\bno\.?$|number/;
+  const IP_REF = /inv(oice)?\.? ?(no|num|#)|bill ?(no|num|#)|vch|voucher|ref|utr|cheque|chq|\bdoc|txn|transaction|instrument|\bno\.?$|number/;
   const IP_SERIAL = /^s\.? ?no\.?$|^sr\.? ?no\.?$|^sl\.? ?no\.?$|^#$/;
   const IP_PART = /particular|narration|description|remark|details|mode|bank|customer|party|item/;
-  const IP_AMT = /amount|amt|value|total|receiv|paid|payment|receipt|rs\.?|inr|₹|tds|withholding/;
-  const IP_SKIP = /taxable|basic|cgst|sgst|igst|utgst|\bgst\b|\bvat\b|\btax\b|cess|qty|quantity|rate|price|freight|weight|discount|hsn|due|balance|outstanding|pending|short|excess|basis|base /;
+  const IP_AMT = /amount|amt|value|total|receiv|paid|payment|receipt|rs\.?|inr|₹|tds/;
+  const IP_SKIP = /taxable|basic|cgst|sgst|igst|utgst|\bgst\b|\btax\b|cess|qty|quantity|rate|price|freight|weight|discount|hsn|due|balance|outstanding|pending|short|excess/;
   const IP_STRONG = /grand|gross|invoice (value|amount|amt)|bill (value|amount|amt)|inv\.? ?(value|amount|amt)|incl|net (amount|payable|value)|total (amount|value|invoice)|^total$/;
   const IP_PAYW = /receiv|paid|payment|pymt|receipt|collection|deposit|utr|cheque|chq|neft|rtgs|imps|\bupi\b|bank/;
-  const IP_INVW = /invoice|\binv\b|bill|sale|supply|dispatch|despatch|purchase|grn/;
-  const IP_TOTAL = /^(sub ?)?total\b|^grand total|^closing|^net (balance|outstanding|receivable|payable|due|amount)|^balance\b|^bal\.?\b|^outstanding|^amount due|^due amount|^total outstanding/i;
+  const IP_INVW = /invoice|\binv\b|bill|sale|supply|dispatch|despatch/;
+  const IP_TOTAL = /^(sub ?)?total\b|^grand total|^closing|^net (balance|outstanding|receivable|due|amount)|^balance\b|^bal\.?\b|^outstanding|^amount due|^due amount|^total outstanding/i;
   const ipLabel = (r, js) => { for (const j of js) { const c = r[j]; if (c == null || c instanceof Date || typeof c === 'number') continue; const s = String(c).trim(); if (s && parseAmount(s) == null && parseDate(s) == null && !/^\d+\.?$/.test(s)) return s; } return ''; };
 
   function ipHeader(cells) {
@@ -597,10 +627,9 @@
       if (!s) return null;
       if (IP_DATE.test(s) && !/due|update/.test(s)) return { j, k: 'date', s };
       if (IP_SERIAL.test(s)) return { j, k: 'serial', s };
-      if (/currency|status|method|class|location|unit|vendor id|vendor name|supplier/.test(s)) return { j, k: 'other', s };
       if (IP_REF.test(s) && !/amount|amt|value/.test(s)) return { j, k: 'ref', s };
       if (IP_PART.test(s) && !/amount|amt|value/.test(s)) return { j, k: 'part', s };
-      if (IP_AMT.test(s) && !/>>>/.test(s)) return { j, k: 'amt', s };
+      if (IP_AMT.test(s)) return { j, k: 'amt', s };
       return { j, k: 'other', s };
     });
     const dates = cols.filter(c => c && c.k === 'date').length, amts = cols.filter(c => c && c.k === 'amt').length;
@@ -609,8 +638,7 @@
   }
 
   function ipSide(s, ctx) {
-    if (/tds|tax deducted|194|withholding/.test(s)) return 'tds';
-    if (/debit note|deduction|claim|\bdn\b/.test(s)) return 'dn';
+    if (/tds|tax deducted|194/.test(s)) return 'tds';
     if (IP_PAYW.test(s)) return 'pay';
     if (IP_INVW.test(s)) return 'inv';
     if (ctx.pay && !ctx.inv) return 'pay';
@@ -618,6 +646,7 @@
     return null;
   }
 
+  // the column groups of one header row: runs of filled cells, split again at each further date column
   function ipSpecs(h, contextText, sheetName) {
     const groups = [];
     let cur = null;
@@ -625,7 +654,8 @@
       if (!c) { cur = null; return; }
       if (!cur || (c.k === 'date' && cur.some(x => x.k === 'date') && cur.some(x => x.k === 'amt'))) {
         const next = [];
-        if (cur) while (cur.length && cur[cur.length - 1].k === 'ref' && /utr|chq|cheque|txn|transaction|instrument|neft|rtgs|receipt|payment/.test(cur[cur.length - 1].s)) next.unshift(cur.pop());
+        // "Inv No | Inv Date | Inv Amt | UTR | Pay Date | Pay Amt": the UTR belongs to the payment
+        if (cur) while (cur.length && cur[cur.length - 1].k === 'ref' && /utr|chq|cheque|txn|transaction|instrument|neft|rtgs|receipt/.test(cur[cur.length - 1].s)) next.unshift(cur.pop());
         cur = next; groups.push(cur);
       }
       cur.push(c);
@@ -634,29 +664,26 @@
     const specs = [];
     groups.forEach((g, gi) => {
       const gText = g.map(c => c.s).join(' ');
+      // context for an ambiguous "Amount" column: this group's own headers, then a title above it, then the sheet name
       const ctx = { pay: IP_PAYW.test(gText), inv: IP_INVW.test(gText) };
       if (!ctx.pay && !ctx.inv) { ctx.pay = IP_PAYW.test(ctxAll); ctx.inv = IP_INVW.test(ctxAll); }
       let amts = g.filter(c => c.k === 'amt').map(c => ({ c, side: ipSide(c.s, ctx) }));
-      amts = amts.filter(a => !IP_SKIP.test(a.c.s) || IP_STRONG.test(a.c.s) && !/total (gst|tax)|tax total|base gross/.test(a.c.s) || a.side === 'tds');
-      const invs = amts.filter(a => a.side !== 'pay' && a.side !== 'tds' && a.side !== 'dn');
+      amts = amts.filter(a => !IP_SKIP.test(a.c.s) || IP_STRONG.test(a.c.s) && !/total (gst|tax)|tax total/.test(a.c.s) || a.side === 'tds');
+      // several invoice-side columns (taxable, GST, total): keep the invoice total only
+      const invs = amts.filter(a => a.side !== 'pay' && a.side !== 'tds');
       if (invs.length > 1) {
         const strong = invs.find(a => IP_STRONG.test(a.c.s)) || invs[invs.length - 1];
         amts = amts.filter(a => !invs.includes(a) || a === strong);
       }
       const pays = amts.filter(a => a.side === 'pay');
       if (pays.length > 1) { const keep = pays.find(a => /amount|amt|receiv|paid/.test(a.c.s)) || pays[0]; amts = amts.filter(a => a.side !== 'pay' || a === keep); }
-      const tdss = amts.filter(a => a.side === 'tds');
-      if (tdss.length > 1) { const keep = tdss.find(a => /amount|amt/.test(a.c.s)) || tdss[0]; amts = amts.filter(a => a.side !== 'tds' || a === keep); }
       for (const a of amts) {
         const left = g.filter(c => c.k === 'date' && c.j < a.c.j);
         const date = (left.length ? left[left.length - 1] : g.find(c => c.k === 'date')) || h.cols.filter(c => c && c.k === 'date').sort((x, y) => Math.abs(x.j - a.c.j) - Math.abs(y.j - a.c.j))[0];
         const refs = g.filter(c => c.k === 'ref');
         const side = a.side || 'inv';
-        const pref = side === 'inv' || side === 'tds' ? refs.find(c => /inv|bill|vch|voucher|doc|no/.test(c.s) && !/utr|chq|cheque|txn|payment/.test(c.s)) : refs.find(c => /utr|chq|cheque|txn|transaction|instrument|payment|ref/.test(c.s));
-        // the payment's own date ("Payment Date") rather than the invoice date, when the table has both
-        const payDate = side === 'pay' ? g.find(c => c.k === 'date' && /pay|paid|receipt|clear|value/.test(c.s)) : null;
-        const invDate = g.find(c => c.k === 'date' && /inv|bill|doc/.test(c.s));
-        specs.push({ amt: a.c.j, side, guessed: !a.side, date: payDate ? payDate.j : date ? date.j : null, invDate: invDate ? invDate.j : null, ref: (pref || (side === 'pay' ? null : refs[0]) || {}).j, payRef: side === 'pay' && !!pref, invRef: (refs.find(c => /inv|bill/.test(c.s)) || {}).j, part: (g.find(c => c.k === 'part') || {}).j, cols: g.map(c => c.j), head: a.c.s, gi });
+        const pref = side === 'inv' ? refs.find(c => /inv|bill|vch|voucher|doc|no/.test(c.s) && !/utr|chq|cheque|txn/.test(c.s)) : refs.find(c => /utr|chq|cheque|txn|transaction|instrument|ref/.test(c.s));
+        specs.push({ amt: a.c.j, side, guessed: !a.side, date: date ? date.j : null, ref: (pref || refs[0] || {}).j, part: (g.find(c => c.k === 'part') || {}).j, cols: g.map(c => c.j), head: a.c.s, gi });
       }
     });
     return specs;
@@ -680,100 +707,201 @@
         if (h) {
           specs = ipSpecs(h, above.slice(-3).join(' '), sh.name);
           specs.forEach(s => { if (s.guessed) guessed++; });
-          // a register of paid invoices (invoice no. + payment amount, no invoice amount): each row is our invoice and its payment
-          if (specs.some(s => s.side === 'pay' && s.invRef != null) && !specs.some(s => s.side === 'inv')) {
-            const p = specs.find(s => s.side === 'pay');
-            specs.unshift({ ...p, side: 'inv', date: p.invDate ?? p.date, ref: p.invRef, payRef: false, head: p.head + ' (invoice paid)', register: true });
-            res.register = true;
-          }
           res.tables.push({ sheet: sh.name, row: i + 1, cols: specs.map(s => s.side + ': ' + s.head) });
           above = [];
           continue;
         }
+        // opening balance given as a line ("Opening Balance  1,25,000.00")
         if (/opening/i.test(rowText) && !res.lines.some(l => l.kind === 'opening')) {
-          let a = null;
-          if (specs) for (const s of specs) { const v = parseAmount(r[s.amt]); if (v != null && v !== 0) { a = v; break; } }
-          if (a == null) { const j = cellsTxt.findIndex(t => /opening/i.test(t)); for (let k = j + 1; k < r.length && a == null; k++) { const v = parseAmount(r[k]); if (v != null && !(r[k] instanceof Date)) a = v; } if (a == null) { const m = rowText.match(/opening[^0-9-]*(-?[\d,]+(?:\.\d+)?)\s*(dr|cr)?/i); if (m) a = parseAmount(m[1]) * (m[2] && m[2].toLowerCase() === 'dr' ? -1 : 1); } }
+          let a = null, side = 'inv';
+          if (specs) for (const s of specs) { const v = parseAmount(r[s.amt]); if (v != null && v !== 0) { a = v; side = s.side === 'inv' ? 'inv' : 'pay'; break; } }
+          if (a == null) { const j = cellsTxt.findIndex(t => /opening/i.test(t)); for (let k = j + 1; k < r.length && a == null; k++) { const v = parseAmount(r[k]); if (v != null && !(r[k] instanceof Date)) a = v; } if (a == null) { const m = rowText.match(/opening[^0-9-]*(-?[\d,]+(?:\.\d+)?)\s*(dr|cr)?/i); if (m) a = parseAmount(m[1]) * (m[2] && m[2].toLowerCase() === 'cr' ? -1 : 1); } else if (/\bcr\.?\b/i.test(rowText)) a = -Math.abs(a); }
           if (a != null && a !== 0) {
-            // an opening on a customer's sheet is the amount they owe us: a credit in their books
-            const x = -a;
+            const x = side === 'inv' ? a : -a;
             res.lines.push({ date: null, part: 'Opening Balance', vtype: '', vch: '', dr: x > 0 ? x : 0, cr: x < 0 ? -x : 0, kind: 'opening' });
             continue;
           }
         }
+        // a text-only line (e.g. "Payments Received") titles the next table below it
         if (specs && !r.some(c => c instanceof Date || typeof c === 'number' || parseAmount(c) != null)) { above.push(rowText); continue; }
         if (!specs) { above.push(rowText); if (!res.title && sh === sheets[0] && rowText.length > 3 && rowText.length < 90 && !/\d{4,}/.test(rowText)) res.title = rowText; continue; }
         const rowLabel = ipLabel(r, r.map((_, j) => j));
         if (IP_TOTAL.test(rowLabel) && !specs.some(s => s.date != null && parseDate(r[s.date]) != null)) {
-          if (/closing|balance|\bbal\b|outstanding|due|payable/i.test(rowLabel)) {
+          // a printed balance / outstanding line: keep it as the vendor's stated closing; plain totals are ignored
+          if (/closing|balance|\bbal\b|outstanding|due|receivable/i.test(rowLabel)) {
             const nums = r.map(c => (c instanceof Date ? null : parseAmount(c))).filter(v => v != null && v !== 0);
-            if (nums.length) res.statedClosing = r2(-nums[nums.length - 1] * (/\bdr\.?\b/i.test(rowText) ? -1 : 1));
+            if (nums.length) res.statedClosing = r2(nums[nums.length - 1] * (/\bcr\.?\b/i.test(rowText) ? -1 : 1));
           }
           continue;
         }
         for (const s of specs) {
           const a = parseAmount(r[s.amt]);
           if (a == null || Math.abs(a) < 0.005) continue;
-          if (IP_TOTAL.test(ipLabel(r, s.cols)) && (s.date == null || parseDate(r[s.date]) == null)) continue;
+          if (IP_TOTAL.test(ipLabel(r, s.cols)) && (s.date == null || parseDate(r[s.date]) == null)) continue; // side-by-side table total
           const d = s.date == null ? null : parseDate(r[s.date]);
           const ref = s.ref == null ? '' : String(r[s.ref] ?? '').trim();
           const part = s.part == null ? '' : String(r[s.part] ?? '').trim();
-          const invRef = s.invRef == null ? '' : String(r[s.invRef] ?? '').trim();
-          if (d == null && !ref && !part) continue;
+          if (d == null && !ref && !part) continue; // stray figure (column total without a label)
           const key = sh.name + '|' + s.gi + '|' + s.amt;
           const date = d ?? lastDate[key] ?? null;
           if (d != null) lastDate[key] = d;
-          // customer's books: our invoice is a credit (-), their payment / deduction / TDS a debit (+)
-          const x = s.side === 'inv' ? -a : a;
-          const vtype = s.side === 'inv' ? (a < 0 ? 'Debit Note' : 'Purchase') : s.side === 'tds' ? 'TDS' : s.side === 'dn' ? 'Debit Note' : 'Payment';
-          res.lines.push({ date, part: part || (s.side === 'inv' ? 'Invoice' : s.side === 'tds' ? 'TDS' : s.side === 'dn' ? 'Deduction' : 'Payment made'), vtype, vch: ref, invRef: s.side !== 'inv' ? invRef : '', payKey: s.side === 'pay' ? (s.payRef && ref ? 'R:' + ref.toUpperCase() : date != null ? 'D:' + date : '') : '', dr: x > 0 ? r2(x) : 0, cr: x < 0 ? r2(-x) : 0, kind: '', raw: s.side === 'inv' ? rowText : '' });
+          const x = s.side === 'inv' ? a : -a;
+          const vtype = s.side === 'inv' ? (a < 0 ? 'Credit Note' : 'Invoice') : s.side === 'tds' ? 'TDS' : 'Payment Received';
+          res.lines.push({ date, part: part || (s.side === 'inv' ? 'Invoice' : s.side === 'tds' ? 'TDS' : 'Payment received'), vtype, vch: ref, dr: x > 0 ? r2(x) : 0, cr: x < 0 ? r2(-x) : 0, kind: '' });
         }
       }
     }
-    // payments listed invoice by invoice: one line per payment reference (UTR / payment id), else per payment date, as the bank shows it
-    const byRef = new Map(), out = [];
-    for (const l of res.lines) {
-      const k = l.payKey;
-      delete l.payKey;
-      if (l.vtype === 'Payment' && k) {
-        if (k.startsWith('D:')) l.vch = '';
-        if (byRef.has(k)) { const p = byRef.get(k); p.dr = r2(p.dr + l.dr); p.cr = r2(p.cr + l.cr); p.n++; if (l.date != null && (p.date == null || l.date > p.date)) p.date = l.date; if (l.invRef) p.invRefs.push(l.invRef); continue; }
-        const p = { ...l, n: 1, invRefs: l.invRef ? [l.invRef] : [] };
-        byRef.set(k, p); out.push(p); continue;
-      }
-      out.push(l);
-    }
-    out.forEach(l => { if (l.n > 1) l.part = 'Payment against ' + l.n + ' invoices'; delete l.n; delete l.invRefs; delete l.invRef; });
-    res.lines = out;
-    if (guessed) res.warnings.push('Could not tell from the headings whether ' + guessed + ' amount column(s) were invoices or payments; read them as invoices. Check the Customer lines tab.');
+    if (guessed) res.warnings.push('Could not tell from the headings whether ' + guessed + ' amount column(s) were invoices or payments; read them as invoices. Check the Vendor lines tab.');
     res.lines.sort((a, b) => (a.kind === 'opening' ? -1 : 0) - (b.kind === 'opening' ? -1 : 0) || (a.date ?? 0) - (b.date ?? 0));
     finishVendor(res);
+    // the vendor's own balance line may be printed either way round
     if (res.statedClosing != null && Math.abs(Math.abs(res.statedClosing) - Math.abs(res.computedClosing)) < 1 && Math.abs(res.statedClosing - res.computedClosing) >= 1) { res.statedClosing = -res.statedClosing; res.check = 'ok'; }
     return res;
   }
 
-  // totals behind the balancing figure of an invoice + payment statement (receivable sense)
+  // totals behind the balancing figure of an invoice + payment statement
   function invPayTotals(lines) {
     const t = { open: 0, inv: 0, pay: 0 };
     for (const l of lines) {
-      if (l.kind === 'opening') t.open -= l.v;
-      else if (l.v < 0) t.inv -= l.v;
-      else t.pay += l.v;
+      if (l.kind === 'opening') t.open += l.v;
+      else if (l.v > 0) t.inv += l.v;
+      else t.pay -= l.v;
     }
     t.open = r2(t.open); t.inv = r2(t.inv); t.pay = r2(t.pay); t.closing = r2(t.open + t.inv - t.pay);
     return t;
   }
 
-  /* ---------- matching ---------- */
-  // nature: 'inv' raises the receivable, 'pay' lowers it
-  const NATURE = { invoice: 'inv', dn: 'inv', jvdr: 'inv', payrev: 'inv', payment: 'pay', cn: 'pay', jvcr: 'pay', tds: 'tds', opening: 'open' };
-  const VNATURE = { invoice: 'inv', cn: 'inv', refund: 'inv', payment: 'pay', dn: 'pay', ourSale: 'pay', tds: 'tds', opening: 'open' };
-  const VCAT = { invoice: 'V_INV', refund: 'V_REFUND', dn: 'V_DN', payment: 'V_PAY', cn: 'V_CN', ourSale: 'V_OURSALE', tds: 'TDS' };
-  const SCAT = { invoice: 'S_INV', payment: 'S_PAY', dn: 'S_DN', cn: 'S_CN', payrev: 'S_PAYREV', jvdr: 'S_JVDR', jvcr: 'S_JVCR', tds: 'TDS' };
+  /* ---------- our books in any layout: SAP line items, a Dr / Cr ledger (Tally, Busy, other ERP), or invoices + payments ---------- */
+  // kind of an entry in our own ledger of the vendor; amt = Debit - Credit (invoice < 0, payment > 0)
+  function classifyBooks(l, amt) {
+    if (l.kind === 'opening') return 'opening';
+    const vt = String(l.vtype || '').trim().toLowerCase();
+    const t = (l.part + ' ' + (l.note || '')).toLowerCase();
+    const tds = /\btds\b|tax deducted|\b194 ?[a-z]\b|withholding/;
+    if (tds.test(vt)) return 'tds';
+    if (/debit ?note|dr\.? ?note|\bdrnt\b|d\/note|purc\w* ?ret|return/.test(vt)) return amt > 0 ? 'dn' : 'jvcr';
+    if (/credit ?note|cr\.? ?note|\bcrnt\b|c\/note/.test(vt)) return amt < 0 ? 'jvcr' : 'dn';
+    if (/^purc|purchase|^(inv|bill|expense)|invoice|^(re|kr)$/.test(vt)) return amt < 0 ? 'invoice' : 'dn';
+    if (/^sale/.test(vt)) return amt > 0 ? 'jvdr' : 'jvcr';
+    if (/payment|\bpymt\b|\bpmt\b|receipt|\brcpt\b|bank|contra|cash/.test(vt) || PAY_TYPES.has(vt.toUpperCase())) return amt > 0 ? 'payment' : 'payrev';
+    // journals, and ledgers without a voucher type: go by the text
+    if (tds.test(t)) return 'tds';
+    if (/debit ?note|purchase return/.test(t)) return amt > 0 ? 'dn' : 'jvcr';
+    if (PAY_HINT.test(t) && !/bank charge/.test(t)) return amt > 0 ? 'payment' : 'payrev';
+    if (amt < 0) return !vt || l.sref || /purchase|invoice|\bbill\b/.test(t) ? 'invoice' : 'jvcr';
+    return 'jvdr';
+  }
+  // bill numbers named in a narration or in Tally's bill-wise details ("New Ref SP/12", "Inv No. 123")
+  function billRefs(s) {
+    const out = [], re = /(?:new ref|agst\.? ?ref|\binv(?:oice)?\b\.?|\bbill\b)[\s.:#\-]*(?:(?:no|num|number)\b)?[\s.:#\-]*([a-z0-9][a-z0-9\/\-]*)/gi;
+    let m;
+    while ((m = re.exec(String(s || '')))) if (/\d/.test(m[1]) && parseDate(m[1]) == null) out.push(m[1]);
+    return out;
+  }
 
-  // Several "our books" exports (e.g. customer + vendor account of the same party) become one list
+  // a ledger as read by parseVendorPdf / parseVendorRows / parseVendorInvPay -> entries of our books
+  function booksFromLedger(p, opt) {
+    opt = opt || {};
+    const out = { file: p.file, entries: [], warnings: p.warnings.slice(), account: '', format: opt.format || 'ledger' };
+    // our invoice + payment lists are read with invoices as Dr: turn them round
+    let sg = opt.format === 'invpay' ? -1 : 1;
+    let right = 0, wrong = 0;
+    for (const l of p.lines) {
+      const t = ((l.vtype || '') + ' ' + (l.vtype ? '' : l.part)).toLowerCase(), v = sg * ((l.dr || 0) - (l.cr || 0));
+      const s = /debit|credit|return|note|sale/.test(t) ? 0 : /purc|invoice|\bbill/.test(t) ? -1 : /payment|pymt|\bpaid\b/.test(t) ? 1 : 0;
+      if (s && v && l.kind !== 'opening') { if (Math.sign(v) === s) right++; else wrong++; }
+    }
+    if (wrong > right && wrong >= 2) {
+      if (opt.signed) { sg = -sg; out.flipped = true; out.warnings.push('Invoices carry a plus sign in this file, so they were read as payable to the vendor.'); }
+      else if (!opt.swap) out.warnings.push('Purchases are on the Debit side and payments on the Credit side in this file. If it shows the account from the vendor\'s side, tick "Swap Dr / Cr" next to the file.');
+    }
+    if (opt.swap) sg = -sg;
+    p.lines.forEach((l, i) => {
+      const amt = r2(sg * ((l.dr || 0) - (l.cr || 0)));
+      const kind = classifyBooks(l, amt);
+      const vch = String(l.vch || '').trim(), text = (l.part + (l.note ? ' ' + l.note : '')).trim();
+      const pay = kind === 'payment' || kind === 'payrev' || kind === 'opening';
+      const named = pay ? [] : billRefs(text + ' ' + (l.xref || ''));
+      const sref = String(l.sref || '').trim();
+      const keys = [...new Set([sref, ...named, ...(sref || named.length ? [] : vch.split(/\s+/).filter(w => /\d/.test(w)))].filter(Boolean))];
+      const e = {
+        id: 'S' + (i + 1), src: 'sap', ledger: true, row: i + 1, account: '', name: '', docNo: vch, docType: l.vtype || '', docDate: l.date, postDate: l.date, date: l.date, sgl: '',
+        amt, wht: r2(l.tds || 0), clearing: '', text, ref: kind === 'opening' ? 'Opening' : sref || named[0] || vch, assign: '', keys, kind
+      };
+      // a plain running voucher number of ours is no proof on its own: it ties to a vendor bill only if the amounts agree
+      if (!sref && !named.length && /^\d+$/.test(vch)) e.weakRef = true;
+      out.entries.push(e);
+    });
+    out.computedClosing = r2(out.entries.reduce((a, e) => a + e.amt, 0));
+    if (p.statedClosing != null) out.statedClosing = r2(sg * p.statedClosing);
+    out.check = out.statedClosing == null ? 'none' : Math.abs(out.computedClosing - out.statedClosing) < 1 ? 'ok' : 'diff';
+    return out;
+  }
+
+  // name of the party whose ledger it is, from the lines printed above the table
+  function booksParty(texts) {
+    for (let i = 0; i < Math.min(texts.length, 25); i++) {
+      const t = String(texts[i] || '').trim();
+      let m;
+      if ((m = t.match(/^(?:ledger|account|party|vendor|supplier)(?: name)?\s*[:\-]\s*(.{3,80})$/i))) return m[1].replace(/\s+from\s+\d.*$/i, '').trim();
+      if (/^ledger( account)?$/i.test(t) && i) return String(texts[i - 1]).trim();
+    }
+    return '';
+  }
+
+  // src: { rows, pages, sheets }; opt: { mode: 'auto' | 'sap' | 'ledger' | 'invpay', swap, fix }
+  function parseBooks(src, fileName, opt) {
+    opt = opt || {};
+    const mode = opt.mode || 'auto', rows = src.rows || [];
+    const texts = src.pages && src.pages[0] ? groupRows(src.pages[0].items || []).map(r => r.map(t => t.s).join(' ')) : rows.slice(0, 25).map(r => (r || []).filter(x => typeof x === 'string' && x.trim()).join(' ').trim());
+    const done = r => { r.party = booksParty(texts.filter(Boolean)); return r; };
+    const asLedger = (p, r) => {
+      const signed = !p.lines.some(l => l.cr) || !p.lines.some(l => l.dr) || r;
+      return done(booksFromLedger(p, { swap: opt.swap, signed }));
+    };
+    const singleAmt = f => { // only one signed Amount column, no Debit / Credit columns
+      if (f) return f.col.dr == null && f.col.cr == null && f.col.side == null;
+      const hr = rows.slice(0, 60).find(r => { const c = (r || []).map(x => String(x ?? '').trim().toLowerCase()); return c.some(s => /date$/.test(s)) && c.some(s => /^(amount|amt|debit|dr\b)|\(dr/.test(s)); });
+      return !!hr && !hr.some(x => /debit|credit|\bdr\b|\bcr\b/i.test(String(x ?? '')));
+    };
+    if (opt.fix) return asLedger(parseVendorRows(rows, fileName, opt.fix), singleAmt(opt.fix));
+    const sap = mode === 'auto' || mode === 'sap' ? parseSapRows(rows, fileName) : null;
+    if (sap) { sap.format = 'sap'; if (opt.swap) sap.entries.forEach(e => { e.amt = -e.amt; }); }
+    if (mode === 'sap' || (sap && sap.entries.length && sap.sure)) return done(sap);
+    const cand = [];
+    if (mode !== 'invpay') {
+      if (src.pages) { const p = parseVendorPdf(src.pages, fileName); if (p.lines.length) cand.push(asLedger(p, false)); }
+      if (!cand.length || cand[0].entries.length < 2) { const p = parseVendorRows(rows, fileName); if (p.lines.length) cand.push(asLedger(p, singleAmt())); }
+    }
+    cand.sort((a, b) => b.entries.length - a.entries.length);
+    let best = cand[0];
+    if (mode === 'invpay' || mode === 'auto') {
+      const ip = parseVendorInvPay(src.sheets || [{ name: '', rows }], fileName);
+      if (ip.lines.length && (mode === 'invpay' || (!ip.ledgerLike && (!best || ip.lines.length > best.entries.length)))) best = done(booksFromLedger(ip, { swap: opt.swap, format: 'invpay' }));
+    }
+    if (sap && sap.entries.length && (!best || sap.entries.length > best.entries.length)) best = done(sap);
+    return best || done({ file: fileName || '', entries: [], account: '', format: mode === 'auto' ? 'ledger' : mode, warnings: ['The columns could not be recognised.'], check: 'none' });
+  }
+
+  /* ---------- matching ---------- */
+  const NATURE = { invoice: 'inv', dn: 'pay', payment: 'pay', payrev: 'inv', jvdr: 'pay', jvcr: 'inv', tds: 'tds', opening: 'open' };
+  const VNATURE = { invoice: 'inv', refund: 'inv', dn: 'inv', payment: 'pay', cn: 'pay', ourSale: 'pay', tds: 'tds', opening: 'open' };
+  const VCAT = { invoice: 'V_INV', refund: 'V_REFUND', dn: 'V_DN', payment: 'V_PAY', cn: 'V_CN', ourSale: 'V_OURSALE', tds: 'TDS' };
+  const SCAT = { invoice: 'S_INV', payment: 'S_PAY', dn: 'S_DN', payrev: 'S_PAYREV', jvdr: 'S_JVDR', jvcr: 'S_JVCR', tds: 'TDS' };
+
+  // Several "our books" exports (e.g. vendor + customer account of the same party) become one list
   function mergeSap(list) {
+    // Ledgers of our books for successive years: the later one's opening already carries the earlier one
+    const late = [];
+    const span = s => { const d = s.entries.filter(e => e.kind !== 'opening' && e.date != null).map(e => e.date), o = s.entries.filter(e => e.kind === 'opening'); return { s, from: d.length ? Math.min(...d) : null, to: d.length ? Math.max(...d) : null, open: o.length ? r2(sumA(o)) : null, close: r2(sumA(s.entries)) }; };
+    const sp = list.filter(s => s.format === 'ledger').map(span);
+    for (const a of sp) {
+      const next = sp.filter(b => b !== a && a.to != null && b.from != null && a.to < b.from && (b.open != null || Math.abs(a.close) < 1)).sort((x, y) => x.from - y.from)[0];
+      if (next) late.push({ s: a.s, w: a.s.file + ' is an earlier year of our ledger: left out, as ' + next.s.file + ' carries it forward in its opening balance ' + inr(next.open || 0) + '.' + (Math.abs(a.close - (next.open || 0)) >= 1 ? ' Note: the earlier ledger closes at ' + inr(a.close) + ', which differs from that opening.' : '') });
+    }
+    list = list.filter(s => !late.some(x => x.s === s));
     const out = { file: list.map(s => s.file).join(', '), entries: [], warnings: [], account: list.map(s => s.account).filter(Boolean).join(', ') };
+    out.warnings.push(...late.map(x => x.w));
     let n = 0;
     for (const s of list) {
       out.warnings.push(...s.warnings.map(w => s.file + ': ' + w));
@@ -788,14 +916,15 @@
     const asOn = opt.asOn;
     const excluded = { sap: 0, ven: 0 };
     const S0 = sapRes.entries.filter(e => { if (asOn != null && e.kind !== 'opening' && (e.postDate ?? e.date) > asOn) { excluded.sap++; return false; } return true; });
-    // SAP clearing entries have no customer counterpart and are left out: nil lines, and documents whose lines cancel out
+    // SAP clearing entries have no vendor counterpart and are left out of the reco: nil lines, and documents
+    // (e.g. advance clearing: special G/L A -> normal) whose lines cancel out, as a whole or in +X / -X pairs
     const clearing = new Set();
     {
       const byDoc = new Map();
       for (const e of S0) {
         if (e.kind === 'opening') continue;
         if (Math.abs(e.amt) < 0.005) { clearing.add(e); continue; }
-        if (!e.docNo) continue;
+        if (!e.docNo || e.ledger) continue; // Tally numbers each voucher type separately: same number is not same document
         const k = e.docNo + '|' + (e.file || '');
         if (!byDoc.has(k)) byDoc.set(k, []);
         byDoc.get(k).push(e);
@@ -812,50 +941,41 @@
     }
     excluded.clearing = [...clearing];
     const S = S0.filter(e => !clearing.has(e)).map(e => ({ ...e, m: null }));
-    // statements of consecutive years / periods: a later file's opening is the earlier file's closing, so it is not counted again
-    const chained = new Set();
-    {
-      const closeOf = vr => r2(vr.lines.reduce((a, l) => a + l.v, 0));
-      const firstDay = vr => vr.lines.reduce((mn, l) => (l.kind !== 'opening' && l.date != null && (mn == null || l.date < mn) ? l.date : mn), null);
-      const lastDay = vr => vr.lines.reduce((mx, l) => (l.kind !== 'opening' && l.date != null && (mx == null || l.date > mx) ? l.date : mx), null);
-      for (const b of venList) {
-        const ob = b.lines.filter(l => l.kind === 'opening');
-        const o = r2(ob.reduce((a, l) => a + l.v, 0));
-        if (!ob.length || Math.abs(o) < 0.005) continue;
-        const a = venList.find(x => x !== b && Math.abs(closeOf(x) - o) <= 1 && (lastDay(x) == null || firstDay(b) == null || lastDay(x) <= firstDay(b)));
-        if (a) { ob.forEach(l => chained.add(l)); b.chainedFrom = a.file; }
-      }
+    // Statements of the same ledger for different years (e.g. FY 2025-26 and FY 2026-27): the latest one's
+    // opening balance already carries the earlier years forward, so an earlier statement that ends before a
+    // later one starts is left out and only the latest statement's opening is used.
+    const spanOf = vr => {
+      const pp = vr.period ? String(vr.period).split(/\s+to\s+/i) : [];
+      const ps = pp.length === 2 ? parseDate(pp[0]) : null, pe = pp.length === 2 ? parseDate(pp[1]) : null;
+      const op = vr.lines.find(l => l.kind === 'opening');
+      const ds = vr.lines.filter(l => l.kind !== 'opening' && l.date != null).map(l => l.date);
+      const first = ds.length ? Math.min(...ds) : null, last = ds.length ? Math.max(...ds) : null;
+      const start = ps != null && (first == null || ps <= first) ? ps : op && op.date != null && (first == null || op.date <= first) ? op.date : first;
+      const end = pe != null && (last == null || pe >= last) ? pe : last;
+      const closing = r2(vr.lines.reduce((a, l) => a + (l.v ?? ((l.dr || 0) - (l.cr || 0))), 0));
+      return { vr, start, end, opening: op ? r2(op.v ?? ((op.dr || 0) - (op.cr || 0))) : null, openDay: op ? start : null, closing };
+    };
+    const spans = venList.map(spanOf);
+    const superseded = [];
+    for (const a of spans) {
+      if (a.end == null) continue;
+      // the latest later statement that carries this one forward
+      const later = spans.filter(b => b !== a && b.start != null && a.end < b.start && (b.opening != null || Math.abs(a.closing) < 1));
+      if (!later.length) continue;
+      const next = later.reduce((x, b) => (b.start < x.start ? b : x));
+      superseded.push({ file: a.vr.file, period: a.vr.period || '', closing: a.closing, next: next.vr.file, nextOpening: next.opening || 0 });
     }
-    excluded.chained = chained.size;
-    // overlapping statements (the same period sent twice, or a later file repeating the last months): a line already
-    // in an earlier file - same date, amount and text - is counted once
-    const overlap = new Set();
-    if (venList.length > 1) {
-      const seen = new Map();
-      venList.forEach((vr, fi) => {
-        const here = new Map();
-        for (const l of vr.lines) {
-          if (l.kind === 'opening') continue;
-          const k = l.date + '|' + l.v + '|' + String(l.part || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
-          const used = here.get(k) || 0;
-          here.set(k, used + 1);
-          const earlier = seen.get(k) || [];
-          if (earlier.length > used && earlier[used] !== fi) overlap.add(l);
-        }
-        for (const [k, n] of here) { const a = seen.get(k) || []; while (a.length < n) a.push(fi); seen.set(k, a); }
-      });
-      // an overlapping later file's opening is the balance before the repeated lines: the earlier file already has them
-      venList.forEach(vr => { if (vr.lines.some(l => overlap.has(l))) vr.lines.filter(l => l.kind === 'opening').forEach(l => overlap.add(l)); });
-    }
-    excluded.overlap = [...overlap].filter(l => l.kind !== 'opening').length;
+    const venUsed = venList.filter(vr => !superseded.some(x => x.file === vr.file));
+    excluded.superseded = superseded;
+    // the vendor's opening is as at the start of its statement: our entries before that day make up our opening
+    // (a later statement printed without an opening, after one that closed at nil, opens at nil)
+    spans.forEach(sp => { if (sp.openDay == null && superseded.some(x => x.next === sp.vr.file)) sp.openDay = sp.start; });
+    const openDay = spans.filter(sp => venUsed.includes(sp.vr) && sp.openDay != null).reduce((mx, sp) => (mx == null || sp.openDay > mx ? sp.openDay : mx), null);
     const V = [];
-    venList.forEach(vr => vr.lines.forEach(l => {
-      if (chained.has(l) || overlap.has(l)) return;
+    venUsed.forEach(vr => vr.lines.forEach(l => {
       if (asOn != null && l.kind !== 'opening' && l.date != null && l.date > asOn) { excluded.ven++; return; }
       V.push({ ...l, m: null });
     }));
-    // balance jumps (an entry the customer did not print) are never matched: they stay as items of their own
-    V.filter(l => l.kind === 'jump').forEach(l => { l.m = { id: 'J', s: [], v: [l], res: l.v, type: 'jump', how: 'jump' }; });
     const matches = [];
     const addMatch = (ss, vv, how) => {
       const id = 'M' + (matches.length + 1);
@@ -864,7 +984,7 @@
       let type;
       if (how === 'opening') type = 'opening';
       else if (Math.abs(res) <= tol) type = Math.abs(res) < 0.005 ? 'exact' : 'round';
-      else if (wht > 0 && Math.abs(Math.abs(res) - wht) <= tol) type = 'tds';
+      else if (wht > 0 && Math.abs(res - wht) <= tol) type = 'tds';
       else type = 'amtdiff';
       const mm = { id, s: ss, v: vv, res, wht, type, how };
       ss.forEach(e => (e.m = mm)); vv.forEach(l => (l.m = mm));
@@ -878,102 +998,76 @@
       const b = e.postDate != null ? Math.abs(e.postDate - l.date) : 999;
       return Math.min(a, b);
     };
-    const fits = (res, wht) => Math.abs(res) <= tol ? (Math.abs(res) < 0.005 ? 0 : 1) : (wht > 0 && Math.abs(Math.abs(res) - wht) <= tol ? 2 : -1);
-    // difference equal to a standard TDS rate on the gross figure (194Q 0.1%, 194C 1%/2%, 194J 2%/10% ...)
+    const fits = (res, wht) => Math.abs(res) <= tol ? (Math.abs(res) < 0.005 ? 0 : 1) : (wht > 0 && Math.abs(res - wht) <= tol ? 2 : -1);
+    // difference equal to a standard TDS rate on the vendor's gross figure (194Q 0.1%, 194C 1%/2%, 194J 2%/10% ...)
     const TDS_RATES = [0.001, 0.01, 0.02, 0.05, 0.1];
-    // or on the value before GST (194Q / 194C are worked out on the taxable value: 0.1% of invoice / 1.05 etc.)
-    const GST_RATES = [0.05, 0.12, 0.18, 0.28];
-    const rateFit = (res, gross) => Math.abs(res) >= 1 && (TDS_RATES.some(p => Math.abs(Math.abs(res) - p * Math.abs(gross)) <= 1.01) ||
-      [0.001, 0.01, 0.02].some(p => GST_RATES.some(g => Math.abs(Math.abs(res) - p * Math.abs(gross) / (1 + g)) <= 1.01)));
+    const rateFit = (res, gross) => Math.abs(res) >= 1 && TDS_RATES.some(p => Math.abs(Math.abs(res) - p * Math.abs(gross)) <= 1.01);
     // difference = GST on one side only (base value vs value incl. GST): |res| = rate x the smaller figure
+    const GST_RATES = [0.05, 0.12, 0.18, 0.28];
     const gstRate = (res, a, b) => { if (Math.abs(res) < 1) return 0; const sm = Math.min(Math.abs(a), Math.abs(b)); return GST_RATES.find(p => Math.abs(Math.abs(res) - p * sm) <= 1.01) || 0; };
-    // TCS u/s 206C charged by us on the invoice (0.1%, earlier 0.075%) and not booked by the customer
-    const tcsHintAll = S.some(e => /\btcs\b|206\s*c/i.test(e.text + ' ' + e.ref)) || V.some(l => /\btcs\b|206\s*c/i.test(l.part + ' ' + l.vtype + ' ' + l.vch));
+    // TCS u/s 206C charged by the vendor on top of the invoice (0.1%, earlier 0.075%) and not booked by us
+    const tcsHintAll = V.some(l => /\btcs\b|206\s*c/i.test(l.part + ' ' + l.vtype + ' ' + l.vch));
     const tcsFit = (e, l) => {
       const res = e.amt + l.v;
-      if (e.wht > 0 || res < 1 || l.v >= 0 || NATURE[e.kind] !== 'inv') return false;
-      if (![0.001, 0.00075].some(p => Math.abs(res - p * Math.abs(l.v)) <= 1.01)) return false;
-      return tcsHintAll;
+      if (e.wht > 0 || res < 1 || l.v <= 0 || NATURE[e.kind] !== 'inv') return false;
+      if (![0.001, 0.00075].some(p => Math.abs(res - p * Math.abs(e.amt)) <= 1.01)) return false;
+      return tcsHintAll || /\btcs\b|206\s*c/i.test(l.part + ' ' + l.vtype);
     };
-    const anyFit = (e, l) => { const res = e.amt + l.v; return fits(res, e.wht) >= 0 || tcsFit(e, l) || rateFit(res, e.amt) || gstRate(res, e.amt, l.v) > 0; };
+    const anyFit = (e, l) => { const res = e.amt + l.v; return fits(res, e.wht) >= 0 || tcsFit(e, l) || rateFit(res, l.v) || gstRate(res, e.amt, l.v) > 0; };
     const setType = (m) => {
       if (m.type !== 'amtdiff' || m.s.length !== 1 || m.v.length !== 1) return m;
       const e = m.s[0], l = m.v[0];
       if (tcsFit(e, l)) m.type = 'tcs';
       else if (gstRate(m.res, e.amt, l.v)) { m.type = 'gst'; m.gst = gstRate(m.res, e.amt, l.v); }
-      else if (rateFit(m.res, e.amt) && NATURE[e.kind] === VNATURE[l.kind] && m.res > 0) m.type = 'tds';
+      else if ((rateFit(m.res, l.v) || baseRateFit(m.res, e.amt, l.v)) && NATURE[e.kind] === VNATURE[l.kind] && m.res > 0) m.type = 'tds';
       return m;
     };
+    // TDS worked out on our gross figure, or on the value before GST (194Q 0.1%, 194C/194J 1%/2%/10% on the taxable value)
+    const baseRateFit = (res, a, b) => Math.abs(res) >= 1 && [a, b].some(x => [1, 1.05, 1.12, 1.18, 1.28].some(g => TDS_RATES.some(p => Math.abs(Math.abs(res) - p * Math.abs(x) / g) <= 1.01)));
 
-    // 0. opening balances. When our export starts with an opening balance, customer entries dated before our first
-    //    entry belong to that opening too (their ledger goes back further than our extract)
-    const so = S.filter(e => e.kind === 'opening'), vo = V.filter(l => l.kind === 'opening');
-    let fromDay = opt.fromDay ?? null;
-    if (fromDay == null && so.length) fromDay = S.reduce((mn, e) => { const d = e.kind === 'opening' ? null : (e.postDate ?? e.date); return d != null && (mn == null || d < mn) ? d : mn; }, null);
-    if (fromDay != null) V.forEach(l => { if (l.kind !== 'opening' && l.date != null && l.date < fromDay) { l.rolled = true; vo.push(l); } });
-    excluded.rolled = V.filter(l => l.rolled).length;
-    excluded.fromDay = fromDay;
+    // 0. opening balances
+    const so = S.filter(e => e.kind === 'opening' || (openDay != null && (e.docDate ?? e.postDate ?? e.date) != null && (e.docDate ?? e.postDate ?? e.date) < openDay));
+    const vo = V.filter(l => l.kind === 'opening');
+    excluded.intoOpening = so.filter(e => e.kind !== 'opening').length;
     if (so.length || vo.length) addMatch(so, vo, 'opening');
 
-    // 0b. transfers between two of our own accounts (customer <-> vendor of the same party) cancel out
+    // 0b. transfers between two of our own accounts (vendor <-> customer of the same party) cancel out
     if (new Set(S.map(e => e.file)).size > 1) {
       for (const a of free(S)) {
         if (a.kind === 'opening' || a.m) continue;
-        const b = free(S).find(x => x !== a && x.file !== a.file && x.kind !== 'opening' && Math.abs(x.amt + a.amt) <= 0.005 && Math.abs((x.postDate ?? x.date) - (a.postDate ?? a.date)) <= 3);
+        const b = free(S).find(x => x !== a && x.file !== a.file && x.kind !== 'opening' && !(a.ledger && (a.kind === 'invoice' || x.kind === 'invoice')) && Math.abs(x.amt + a.amt) <= 0.005 && Math.abs((x.postDate ?? x.date) - (a.postDate ?? a.date)) <= 3);
         if (b) addMatch([a, b], [], 'internal');
       }
     }
 
-    // 1. our document number (invoice / credit note no.) quoted on the customer's line
-    {
-      const sByDoc = new Map();
-      for (const e of free(S)) {
-        if (e.kind === 'opening') continue;
-        for (const k of docKeys(e.docNo + ' ' + e.ref + ' ' + e.assign)) { if (!sByDoc.has(k)) sByDoc.set(k, []); sByDoc.get(k).push(e); }
-      }
-      const cand = [];
-      for (const l of free(V)) {
-        if (l.kind === 'opening') continue;
-        const keys = docKeys(l.vch + ' ' + l.part + ' ' + (l.raw || ''));
-        for (const k of keys) for (const e of sByDoc.get(k) || []) {
-          if (Math.sign(l.v) === Math.sign(e.amt)) continue;
-          const res = e.amt + l.v, f = fits(res, e.wht), af = anyFit(e, l);
-          if (f < 0 && !af && Math.abs(res) > 0.5 * Math.abs(e.amt)) continue; // a reused number, not the same document
-          cand.push([f >= 0 ? 0 : af ? 1 : 2, keys.size > 1 ? 1 : 0, dd(e, l), e, l, k]);
-        }
-      }
-      cand.sort((a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2]);
-      for (const [, , , e, l, k] of cand) if (!e.m && !l.m) { const m = addMatch([e], [l], 'docno'); m.token = k; }
-    }
-
-    // 1a. reference (invoice / note numbers)
+    // 1. reference (invoice / note numbers)
     const vByKey = new Map();
     for (const l of free(V)) {
       if (l.kind === 'payment' || l.kind === 'tds') continue;
       for (const k of [refKey(l.vch), refKey(l.part)]) if (k) { if (!vByKey.has(k)) vByKey.set(k, []); vByKey.get(k).push(l); }
     }
+    const refCand = [];
     for (const e of free(S)) {
-      if (e.kind === 'payment' || e.kind === 'opening') continue;
-      const keys = [refKey(e.ref), refKey(e.assign), refKey(e.docNo)].filter(Boolean);
-      let best = null, bs = 1e18;
+      if (e.kind === 'payment') continue;
+      const keys = [...new Set([e.ref, e.assign, ...(e.keys || [])].map(refKey).filter(Boolean))];
       for (const k of keys) for (const l of vByKey.get(k) || []) {
-        if (l.m || Math.sign(l.v) === Math.sign(e.amt)) continue;
+        if (Math.sign(l.v) === Math.sign(e.amt)) continue;
         const res = e.amt + l.v, f = fits(res, e.wht);
-        const sc = (f >= 0 ? f : 10 + Math.abs(res) / 1e6) * 1000 + dd(e, l);
-        if (sc < bs) { bs = sc; best = l; }
-      }
-      if (best) {
-        const res = e.amt + best.v;
-        if (fits(res, e.wht) >= 0 || Math.abs(res) <= 0.5 * Math.abs(e.amt)) addMatch([e], [best], 'reference');
+        // a reference hit with a wildly different amount is more likely a reused number: require amounts within 50%
+        if (f < 0 && (e.weakRef || Math.abs(res) > 0.5 * Math.abs(e.amt))) continue;
+        refCand.push([(f >= 0 ? f : 10 + Math.abs(res) / 1e6) * 1000 + dd(e, l), e, l]);
       }
     }
+    // best pairs first, so an entry with the same reference but another amount does not take the vendor's line
+    refCand.sort((a, b) => a[0] - b[0]);
+    for (const [, e, l] of refCand) if (!e.m && !l.m) addMatch([e], [l], 'reference');
 
     // 1b. same serial number once prefixes / financial year are dropped ("26-27/UP/072" = "UP072"), if the amounts agree
     {
       const cand = [];
       for (const e of free(S)) {
         if (e.kind === 'payment' || e.kind === 'opening') continue;
-        const ts = new Set([tailNum(e.ref), tailNum(e.assign)].filter(Boolean));
+        const ts = new Set([e.ref, e.assign, ...(e.keys || [])].map(tailNum).filter(Boolean));
         if (!ts.size) continue;
         for (const l of free(V)) {
           if (l.kind === 'payment' || l.kind === 'tds' || l.kind === 'opening' || Math.sign(l.v) === Math.sign(e.amt)) continue;
@@ -993,17 +1087,39 @@
       for (const a of free(S)) {
         if (a.m || a.kind === 'opening') continue;
         const ka = refKey(a.ref);
+        const PAYN = k => k === 'payment' || k === 'payrev';
         const b = free(S).find(x => x !== a && !x.m && x.kind !== 'opening' && (x.file || '') === (a.file || '') && Math.abs(x.amt + a.amt) < 0.005 &&
           ((ka && refKey(x.ref) === ka && x.docType === a.docType && a.kind !== 'payment' && x.kind !== 'payment') || REV.test(a.text + ' ' + x.text) ||
-            (/^jv/.test(a.kind) && /^jv/.test(x.kind) && x.docType === a.docType && (x.postDate ?? x.date) === (a.postDate ?? a.date))));
+            // a payment and its reversal posted the same day and cleared together
+            (a.clearing && a.clearing === x.clearing && !/opening/i.test(a.clearing) && PAYN(a.kind) && PAYN(x.kind) && (a.postDate ?? a.date) === (x.postDate ?? x.date))));
         if (b) addMatch([a, b], [], 'reversal');
       }
+      // the vendor's credit note names the invoice it cancels in another column (their document no. or bill no.)
+      const names = (x, a) => [a.doc, a.vch].some(k => k && String(k).length >= 6 && (' ' + (x.xref || '') + ' ').toUpperCase().includes(String(k).toUpperCase()));
       for (const a of free(V)) {
         if (a.m || a.kind === 'opening') continue;
         const ka = refKey(a.vch);
         const b = free(V).find(x => x !== a && !x.m && x.kind !== 'opening' && Math.abs(x.v + a.v) < 0.005 &&
-          ((ka && refKey(x.vch) === ka && a.kind !== 'payment' && x.kind !== 'payment') || REV.test(a.part + ' ' + a.vtype + ' ' + x.part + ' ' + x.vtype)) && Math.abs((a.date ?? 0) - (x.date ?? 0)) <= 120);
+          ((ka && refKey(x.vch) === ka && a.kind !== 'payment' && x.kind !== 'payment') || REV.test(a.part + ' ' + a.vtype + ' ' + x.part + ' ' + x.vtype) ||
+            (a.kind !== 'payment' && x.kind !== 'payment' && (names(x, a) || names(a, x)))) && Math.abs((a.date ?? 0) - (x.date ?? 0)) <= 120);
         if (b) addMatch([], [a, b], 'reversal');
+      }
+      // one vendor credit note cancelling two or three of their invoices, at least one of which it names
+      for (const c of free(V)) {
+        if (c.m || c.kind !== 'cn') continue;
+        const named = free(V).filter(a => a.kind === 'invoice' && names(c, a));
+        if (!named.length) continue;
+        const pool = free(V).filter(a => a.kind === 'invoice' && (a.file || '') === (c.file || '') && a.v <= -c.v + 0.005 && Math.abs((a.date ?? 0) - (c.date ?? 0)) <= 120);
+        let hit = null;
+        for (const a of named) {
+          for (const b of pool) if (!hit && b !== a && Math.abs(a.v + b.v + c.v) < 0.005) hit = [a, b];
+          for (let i = 0; i < pool.length && !hit; i++) for (let j = i + 1; j < pool.length && !hit; j++) {
+            const b = pool[i], d = pool[j];
+            if (b !== a && d !== a && Math.abs(a.v + b.v + d.v + c.v) < 0.005) hit = [a, b, d];
+          }
+          if (hit) break;
+        }
+        if (hit) addMatch([], [c, ...hit], 'reversal');
       }
     }
 
@@ -1019,7 +1135,7 @@
         if (e.kind === 'opening') continue;
         for (const t of idTokens(e.ref + ' ' + e.text + ' ' + e.assign)) {
           const ls = vTok.get(t) || [];
-          if (ls.length > 12) continue; // a number on every line (customer code etc.) ties nothing
+          if (ls.length > 12) continue; // a number on every line (vendor code etc.) ties nothing
           for (const l of ls) {
             if (Math.sign(l.v) === Math.sign(e.amt) || !anyFit(e, l)) continue;
             const d = dd(e, l);
@@ -1046,16 +1162,16 @@
     pairs.sort((a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2]);
     for (const [, , , e, l] of pairs) if (!e.m && !l.m) addMatch([e], [l], 'amount');
 
-    // 2b. same-nature pair whose gap is a standard TDS rate, TCS, or GST on one side
+    // 2b. same-nature pair whose gap is a standard TDS rate on the vendor amount (e.g. debit note net of 194Q)
     {
       const rp = [];
       for (const e of free(S)) for (const l of free(V)) {
-        if (e.kind === 'opening' || l.kind === 'opening' || l.kind === 'tds' || e.kind === 'tds') continue;
+        if (e.kind === 'opening' || l.kind === 'opening' || l.kind === 'tds') continue;
         if (Math.sign(l.v) === Math.sign(e.amt) || NATURE[e.kind] !== VNATURE[l.kind]) continue;
         const d = dd(e, l);
         if (d > opt.windowDays) continue;
         const res = e.amt + l.v;
-        const kind = tcsFit(e, l) ? 'tcs' : rateFit(res, e.amt) && res > 0 ? 'tds' : gstRate(res, e.amt, l.v) ? 'gst' : null;
+        const kind = tcsFit(e, l) ? 'tcs' : rateFit(res, l.v) ? 'tds' : gstRate(res, e.amt, l.v) ? 'gst' : null;
         if (kind) rp.push([kind === 'gst' ? 1 : 0, d, e, l, kind]);
       }
       rp.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
@@ -1066,7 +1182,7 @@
       }
     }
 
-    // 3. grouped: one SAP document / receipt vs several customer lines, and vice versa
+    // 3. grouped: one SAP document with several lines vs one vendor line, and vice versa
     const groupBy = (arr, keyFn) => { const m = new Map(); for (const x of arr) { const k = keyFn(x); if (k == null) continue; if (!m.has(k)) m.set(k, []); m.get(k).push(x); } return m; };
     const tryGroupS = (groups) => {
       for (const [, g] of groups) {
@@ -1083,33 +1199,29 @@
         if (best) addMatch(gs, [best], 'group');
       }
     };
-    tryGroupS(groupBy(free(S).filter(e => e.kind !== 'opening' && e.docNo), e => e.docNo + '|' + Math.sign(e.amt)));
+    tryGroupS(groupBy(free(S).filter(e => e.kind !== 'opening' && e.docNo), e => e.docNo + '|' + (e.ledger ? e.docType + '|' + e.date + '|' : '') + Math.sign(e.amt)));
     tryGroupS(groupBy(free(S).filter(e => e.kind === 'payment'), e => (e.postDate ?? e.date) + '|pay'));
-    const tryGroupV = (groups) => {
-      for (const [, g] of groups) {
-        const gv = g.filter(l => !l.m);
-        if (gv.length < 2) continue;
-        const sum = gv.reduce((a, l) => a + l.v, 0);
-        let best = null, bd = 1e9;
-        for (const e of free(S)) {
-          if (e.kind === 'opening' || Math.sign(e.amt) === Math.sign(sum)) continue;
-          if (fits(e.amt + sum, e.wht) < 0) continue;
-          const d = Math.min(...gv.map(l => dd(e, l)));
-          if (d <= opt.windowDays && d < bd) { bd = d; best = e; }
-        }
-        if (best) addMatch([best], gv, 'group');
+    const vGroups = groupBy(free(V).filter(l => l.kind !== 'opening'), l => l.date + '|' + l.kind);
+    for (const [, g] of vGroups) {
+      const gv = g.filter(l => !l.m);
+      if (gv.length < 2) continue;
+      const sum = gv.reduce((a, l) => a + l.v, 0);
+      let best = null, bd = 1e9;
+      for (const e of free(S)) {
+        if (e.kind === 'opening' || Math.sign(e.amt) === Math.sign(sum)) continue;
+        if (fits(e.amt + sum, e.wht) < 0) continue;
+        const d = dd(e, gv[0]);
+        if (d <= opt.windowDays && d < bd) { bd = d; best = e; }
       }
-    };
-    // one payment split by the customer invoice by invoice: same UTR / cheque no., or same date
-    tryGroupV(groupBy(free(V).filter(l => l.kind === 'payment'), l => { const t = [...idTokens(l.part + ' ' + l.vch)][0]; return t ? t + '|' + l.kind : null; }));
-    tryGroupV(groupBy(free(V).filter(l => l.kind !== 'opening'), l => l.date + '|' + l.kind));
+      if (best) addMatch([best], gv, 'group');
+    }
 
-    // 4. small subset sums for payments (combined receipts / split payments) and TDS (quarterly booking vs per-payment TDS)
-    const subsetMatch = (targets, pool, tAmt, pAmt, tDate, pDate, make, win, kmax) => {
+    // 4. small subset sums for payments (combined receipts / split payments)
+    const subsetMatch = (targets, pool, tAmt, pAmt, tDate, pDate, make) => {
       for (const t of targets) {
         if (t.m) continue;
         const want = -tAmt(t);
-        const cand = pool.filter(p => !p.m && Math.sign(pAmt(p)) === Math.sign(want) && Math.abs(pDate(p) - tDate(t)) <= win && Math.abs(pAmt(p)) <= Math.abs(want) + tol)
+        const cand = pool.filter(p => !p.m && Math.sign(pAmt(p)) === Math.sign(want) && Math.abs(pDate(p) - tDate(t)) <= opt.payWindow && Math.abs(pAmt(p)) <= Math.abs(want) + tol)
           .sort((a, b) => Math.abs(pDate(a) - tDate(t)) - Math.abs(pDate(b) - tDate(t))).slice(0, 14);
         let found = null;
         const rec = (start, k, acc, sum) => {
@@ -1118,18 +1230,17 @@
           if (acc.length === k) return;
           for (let i = start; i < cand.length && !found; i++) { acc.push(cand[i]); rec(i + 1, k, acc, sum + pAmt(cand[i])); acc.pop(); }
         };
-        for (let k = 2; k <= kmax && !found; k++) rec(0, k, [], 0);
+        for (let k = 2; k <= 4 && !found; k++) rec(0, k, [], 0);
         if (found) make(t, found);
       }
     };
     const dS = e => e.postDate ?? e.date ?? 0, dV = l => l.date ?? 0;
-    subsetMatch(free(V).filter(l => l.kind === 'payment'), free(S).filter(e => e.kind === 'payment'), l => l.v, e => e.amt, dV, dS, (l, ss) => addMatch(ss, [l], 'combined'), opt.payWindow, 4);
-    subsetMatch(free(S).filter(e => e.kind === 'payment'), free(V).filter(l => l.kind === 'payment'), e => e.amt, l => l.v, dS, dV, (e, vv) => addMatch([e], vv, 'combined'), opt.payWindow, 4);
-    subsetMatch(free(S).filter(e => e.kind === 'tds'), free(V).filter(l => l.kind === 'tds'), e => e.amt, l => l.v, dS, dV, (e, vv) => addMatch([e], vv, 'combined'), 200, 6);
+    subsetMatch(free(V).filter(l => l.kind === 'payment'), free(S).filter(e => e.kind === 'payment'), l => l.v, e => e.amt, dV, dS, (l, ss) => addMatch(ss, [l], 'combined'));
+    subsetMatch(free(S).filter(e => e.kind === 'payment'), free(V).filter(l => l.kind === 'payment'), e => e.amt, l => l.v, dS, dV, (e, vv) => addMatch([e], vv, 'combined'));
 
     // 4b. same-nature amount that is unique on both sides: match whatever the date gap (late booking)
     {
-      const fs2 = free(S).filter(e => e.kind !== 'opening'), fv2 = free(V).filter(l => l.kind !== 'opening');
+      const fs2 = free(S).filter(e => e.kind !== 'opening'), fv2 = free(V).filter(l => l.kind !== 'opening' && l.kind !== 'tds');
       const cands = new Map();
       for (const e of fs2) for (const l of fv2) {
         if (Math.sign(l.v) === Math.sign(e.amt) || NATURE[e.kind] !== VNATURE[l.kind]) continue;
@@ -1142,7 +1253,30 @@
       for (const [e, ls] of cands) if (ls.length === 1 && vCount.get(ls[0]) === 1 && !e.m && !ls[0].m) addMatch([e], ls, 'amount-late');
     }
 
-    // 4c. an unmatched line that exactly explains the opening difference
+    // 4b2. payments a few days apart whose amounts differ by up to 2% (TDS at invoice level, bank charges, short
+    //      payment): one of ours (or several of ours on one day) against one vendor receipt, closest first
+    {
+      const near = (a, b) => Math.abs(a + b) <= 0.02 * Math.max(Math.abs(a), Math.abs(b));
+      const units = [];
+      const sp = free(S).filter(e => e.kind === 'payment'), vp = free(V).filter(l => l.kind === 'payment');
+      for (const e of sp) units.push([e]);
+      for (const [, g] of groupBy(sp, e => dS(e))) if (g.length >= 2 && g.length <= 6) units.push(g);
+      const cand = [];
+      for (const ss of units) {
+        const sum = ss.reduce((a, e) => a + e.amt, 0), d0 = dS(ss[0]);
+        for (const l of vp) {
+          if (Math.sign(l.v) === Math.sign(sum) || !near(sum, l.v)) continue;
+          const d = Math.abs(dV(l) - d0);
+          if (d > opt.payWindow) continue;
+          cand.push([ss.length > 1 ? 1 : 0, Math.abs(sum + l.v) / Math.abs(l.v), d, ss, l]);
+        }
+      }
+      cand.sort((a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2]);
+      for (const [, , , ss, l] of cand) if (!l.m && ss.every(e => !e.m)) addMatch(ss, [l], 'amount-near');
+    }
+
+    // 4c. an unmatched line that exactly explains the opening difference (e.g. vendor shows nil opening
+    //     because our opening payable was already settled by a payment they recorded earlier)
     {
       const om = matches.find(m => m.how === 'opening');
       if (om && Math.abs(om.res) > tol) {
@@ -1153,49 +1287,88 @@
       }
     }
 
-    // 4d. an amount difference fully explained by one unmatched customer debit / credit note of the same size
+    // 4d. an amount difference fully explained by one unmatched vendor credit/debit note of the same size
     for (const m of matches.filter(m => m.type === 'amtdiff')) {
-      const gap = m.res;
-      const note = free(V).find(l => (l.kind === 'cn' || l.kind === 'dn') && Math.abs(gap + l.v) <= tol && dd(m.s[0] || {}, l) <= opt.windowDays);
+      const gap = m.res - (m.wht > 0 && m.res > m.wht ? m.wht : 0);
+      const note = free(V).find(l => (l.kind === 'cn' || l.kind === 'dn') && Math.abs(gap + l.v) <= tol && dd(m.s[0], l) <= opt.windowDays);
       if (!note) continue;
       note.m = m; m.v.push(note); m.note = note;
       m.res = r2(m.res + note.v);
-      m.type = Math.abs(m.res) <= tol ? (Math.abs(m.res) < 0.005 ? 'exact' : 'round') : (m.wht > 0 && Math.abs(Math.abs(m.res) - m.wht) <= tol ? 'tds' : 'amtdiff');
+      m.type = Math.abs(m.res) <= tol ? (Math.abs(m.res) < 0.005 ? 'exact' : 'round') : (m.wht > 0 && Math.abs(m.res - m.wht) <= tol ? 'tds' : 'amtdiff');
     }
     // 4e. a remaining amount difference that is exactly TCS, GST or a TDS rate is named as such
     matches.filter(m => m.type === 'amtdiff').forEach(setType);
-    // 4f. the customer booked our invoice net of our credit note (shortage / rate difference) instead of a debit note:
-    //     invoice - our CN = customer's amount, exactly or net of TDS
-    for (const m of matches.filter(m => m.type === 'amtdiff' && m.s.length === 1 && m.v.length === 1 && m.s[0].kind === 'invoice' && m.res > 0)) {
-      const e = m.s[0];
-      const c = free(S).filter(x => x.kind === 'cn' && x.amt < 0 && -x.amt < m.res + tol && dd(x, m.v[0]) <= opt.windowDays)
-        .map(x => ({ x, res: r2(m.res + x.amt) }))
-        .filter(o => Math.abs(o.res) <= tol || (o.res > 0 && rateFit(o.res, e.amt + o.x.amt)))
-        .sort((a, b) => Math.abs(a.res) - Math.abs(b.res))[0];
-      if (!c) continue;
-      c.x.m = m; m.s.push(c.x); m.ourNote = c.x; m.res = c.res;
-      m.type = Math.abs(m.res) <= tol ? (Math.abs(m.res) < 0.005 ? 'exact' : 'round') : 'tds';
+
+    // 4f. TDS we took off an invoice, while the vendor's receipt for it shows the gross amount: the invoice gap
+    //     and the payment gap cancel, so neither is a reconciling item
+    {
+      const dI = m => Math.min(...m.s.map(e => e.date ?? dS(e)));
+      const invM = matches.filter(m => (m.type === 'tds' || m.type === 'amtdiff') && m.res > 0 && m.s.length && m.s.every(e => NATURE[e.kind] === 'inv'));
+      const payM = matches.filter(m => m.type === 'amtdiff' && m.res < 0 && m.s.length && m.s.every(e => e.kind === 'payment'));
+      const search = (p, cand, maxK, tl) => {
+        let found = null;
+        const rec = (start, acc, sum) => {
+          if (found) return;
+          if (acc.length && Math.abs(sum + p.res) <= tl) { found = acc.slice(); return; }
+          if (acc.length === maxK) return;
+          for (let i = start; i < cand.length && !found; i++) { acc.push(cand[i]); rec(i + 1, acc, sum + cand[i].res); acc.pop(); }
+        };
+        rec(0, [], 0);
+        return found;
+      };
+      // first the invoices our books show as cleared by that payment, then (strictly) any nearby invoice gaps
+      const pass = (clearedOnly) => {
+        for (const p of payM) {
+          if (p.netWith) continue;
+          const pd = Math.min(...p.s.map(dS));
+          const ids = new Set(p.s.flatMap(e => [e.docNo, e.clearing]).filter(Boolean));
+          const cand = invM.filter(m => !m.netWith && m.res <= -p.res + tol && pd - dI(m) >= -60 && pd - dI(m) <= 150 && (!clearedOnly || m.s.some(e => ids.has(e.clearing))))
+            .sort((a, b) => Math.abs(pd - dI(a)) - Math.abs(pd - dI(b))).slice(0, 12);
+          const found = clearedOnly ? search(p, cand, 6, tol) : search(p, cand, 3, 0.01);
+          if (found) net(p, found);
+        }
+      };
+      const net = (p, found) => {
+        p.type = 'netted'; p.netWith = found; p.leftover = r2(p.res + found.reduce((a, m) => a + m.res, 0));
+        found.forEach(m => { m.type = 'netted'; m.netWith = [p]; });
+      };
+      pass(true); pass(false);
+    }
+
+    // 5. vendor TDS credits: tie each to a TDS residual of the same amount (remark only; totals unaffected)
+    const tdsPairs = matches.filter(m => m.type === 'tds');
+    for (const l of V.filter(l => !l.m && l.kind === 'tds')) {
+      const amt = -l.v;
+      let best = null, bd = 1e9;
+      for (const m of tdsPairs) {
+        if (m.tdsLink) continue;
+        if (Math.abs(m.res - amt) > tol) continue;
+        const d = Math.min(...m.s.map(e => dd(e, l)));
+        if (d < bd) { bd = d; best = m; }
+      }
+      if (best) { best.tdsLink = l; l.tdsOf = best; }
     }
 
     /* ---------- reconciling items ---------- */
     const items = [];
     const push = (cat, e, extra) => items.push(Object.assign({ cat, effect: r2(e) }, extra));
     for (const m of matches) {
-      if (m.type === 'opening') { if (Math.abs(m.res) > 0.005) push('OPEN', m.res, { date: null, ref: 'Opening', text: 'Opening balance as per our books vs Customer' }); continue; }
-      const s0 = m.s[0] || {}, v0 = m.v[0] || {};
-      if (m.type === 'tds') push('TDS', m.res, { date: v0.date ?? s0.date, ref: s0.docNo || v0.vch, text: s0.text, link: m });
-      else if (m.type === 'round') push('ROUND', m.res, { date: s0.date, ref: s0.docNo || v0.vch, link: m });
-      else if (m.type === 'tcs') push('TCS', m.res, { date: s0.date ?? v0.date, ref: s0.docNo || v0.vch, link: m });
-      else if (m.type === 'gst') push('GST', m.res, { date: s0.date ?? v0.date, ref: s0.docNo || v0.vch, text: 'GST @' + Math.round(m.gst * 100) + '% - ours ' + inr(sumA(m.s)) + ' vs Customer ' + inr(-sumV(m.v)), link: m });
+      if (m.type === 'opening') { if (Math.abs(m.res) > 0.005) push('OPEN', -m.res, { date: null, ref: 'Opening', text: 'Opening balance as per our books vs Vendor' }); continue; }
+      if (m.type === 'netted') { if (Math.abs(m.leftover || 0) > 0.005) push('ROUND', -m.leftover, { date: m.s[0].date, ref: m.s[0].ref, link: m }); continue; }
+      if (m.type === 'tds') push('TDS', -m.res, { date: m.s[0].date, ref: m.s[0].ref, text: m.s[0].text, link: m });
+      else if (m.type === 'round') push('ROUND', -m.res, { date: m.s[0].date, ref: m.s[0].ref || m.v[0].vch, link: m });
+      else if (m.type === 'tcs') push('TCS', -m.res, { date: m.v[0].date ?? m.s[0].date, ref: m.v[0].vch || m.s[0].ref, link: m });
+      else if (m.type === 'gst') push('GST', -m.res, { date: m.v[0].date ?? m.s[0].date, ref: m.v[0].vch || m.s[0].ref, text: 'GST @' + Math.round(m.gst * 100) + '% - ours ' + inr(-sumA(m.s)) + ' vs Vendor ' + inr(sumV(m.v)), link: m });
       else if (m.type === 'amtdiff') {
-        const t = m.wht > 0 && m.res > m.wht ? m.wht : 0;
-        if (t) push('TDS', t, { date: s0.date, ref: s0.docNo, link: m });
-        push('AMT', m.res - t, { date: s0.date ?? v0.date, ref: s0.docNo || v0.vch, text: 'ours ' + inr(sumA(m.s)) + ' vs Customer ' + inr(-sumV(m.v)), link: m });
+        // part of the gap is TDS we deducted; the rest is a genuine amount difference
+        const t = m.wht > 0 && Math.sign(m.res) === 1 && m.res > m.wht ? m.wht : 0;
+        if (t) push('TDS', -t, { date: m.s[0].date, ref: m.s[0].ref, link: m });
+        push('AMT', -(m.res - t), { date: m.v[0].date ?? m.s[0].date, ref: m.v[0].vch || m.s[0].ref, text: 'ours ' + inr(-sumA(m.s) + t) + ' gross vs Vendor ' + inr(sumV(m.v)), link: m });
       }
     }
-    // the last date the customer's statement covers (its printed period end, else its last entry)
+    // the last date the vendor's statement covers (its printed period end, else its last entry)
     let venEnd = null;
-    venList.forEach(vr => {
+    venUsed.forEach(vr => {
       const pe = vr.period ? parseDate(String(vr.period).split(/\s+to\s+/i)[1] || '') : null;
       const last = vr.lines.reduce((mx, l) => (l.kind !== 'opening' && l.date != null && (mx == null || l.date > mx) ? l.date : mx), null);
       const end = pe != null && (last == null || pe >= last) ? pe : last;
@@ -1204,110 +1377,78 @@
     // duplicates: the same reference and amount booked twice on one side, one copy left unmatched
     const dk = s => { const k = String(s ?? '').toUpperCase().replace(/[^A-Z0-9]/g, ''); return k.length >= 2 && /\d/.test(k) ? k : ''; };
     for (const e of S) if (!e.m && e.kind !== 'opening' && e.kind !== 'payment') {
-      const k = dk(e.docNo) || dk(e.ref);
-      const o = k && S.find(x => x !== e && x.kind === e.kind && (dk(x.docNo) || dk(x.ref)) === k && Math.abs(x.amt - e.amt) < 0.005);
+      const k = dk(e.ref);
+      const o = k && S.find(x => x !== e && x.kind === e.kind && dk(x.ref) === k && Math.abs(x.amt - e.amt) < 0.005);
       if (o) e.dupOf = o;
     }
     for (const l of V) if (!l.m && l.kind !== 'opening' && l.kind !== 'payment' && l.kind !== 'tds') {
-      const k = [...docKeys(l.vch + ' ' + l.part)][0] || dk(l.vch);
-      const o = k && V.find(x => x !== l && x.kind === l.kind && ([...docKeys(x.vch + ' ' + x.part)][0] || dk(x.vch)) === k && Math.abs(x.v - l.v) < 0.005);
+      const k = dk(l.vch);
+      const o = k && V.find(x => x !== l && x.kind === l.kind && dk(x.vch) === k && Math.abs(x.v - l.v) < 0.005);
       if (o) l.dupOf = o;
     }
-    const AFTER = { payment: 'S_PAY_AFTER', invoice: 'S_INV_AFTER', cn: 'S_CN_AFTER' };
+    const AFTER = { payment: 'S_PAY_AFTER', invoice: 'S_INV_AFTER', dn: 'S_DN_AFTER' };
     for (const e of S) if (!e.m) {
-      let cat = SCAT[e.kind] || (e.amt > 0 ? 'S_INV' : 'S_CN');
+      let cat = SCAT[e.kind] || (e.amt < 0 ? 'S_INV' : 'S_DN');
       const d = e.postDate ?? e.date;
       if (e.dupOf) cat = 'S_DUP';
-      else if (venEnd != null && d != null && d > venEnd && e.kind !== 'opening') { cat = AFTER[e.kind] || 'S_OTHER_AFTER'; e.after = true; }
-      push(cat, e.amt, { date: e.date, ref: e.docNo || e.ref, text: e.text, docNo: e.docNo, line: e });
+      else if (venEnd != null && d != null && d > venEnd && e.kind !== 'opening' && e.kind !== 'tds') { cat = AFTER[e.kind] || 'S_OTHER_AFTER'; e.after = true; }
+      push(cat, -e.amt, { date: e.date, ref: e.ref, text: e.text, docNo: e.docNo, line: e });
     }
-    for (const l of V) if (!l.m) push(l.dupOf ? 'V_DUP' : VCAT[l.kind] || (l.v < 0 ? 'V_INV' : 'V_DN'), l.v, { date: l.date, ref: l.vch, text: l.part, line: l });
-    for (const l of V) if (l.kind === 'jump') push('V_JUMP', l.v, { date: l.date, ref: '', text: l.part, line: l });
+    for (const l of V) if (!l.m) push(l.dupOf ? 'V_DUP' : VCAT[l.kind] || (l.v > 0 ? 'V_INV' : 'V_CN'), -l.v, { date: l.date, ref: l.vch, text: l.part, line: l });
     // ageing of each reconciling item against the reco date
     let refDay = asOn ?? venEnd;
     if (refDay == null) S.forEach(e => { const d = e.postDate ?? e.date; if (d != null && (refDay == null || d > refDay)) refDay = d; });
     items.forEach(it => { it.age = refDay != null && it.date != null ? Math.max(0, refDay - it.date) : null; });
 
-    const ourBal = r2(S.reduce((a, e) => a + e.amt, 0));          // + = receivable (Dr)
-    const custBal = r2(-V.reduce((a, l) => a + l.v, 0));          // customer's balance in our terms: + = they owe us (Cr in their books)
+    const ourBal = r2(S.reduce((a, e) => a + e.amt, 0));
+    const vendorBal = r2(V.reduce((a, l) => a + l.v, 0));
+    const ourBalVendorSense = r2(-ourBal);
     const totalEffect = r2(items.reduce((a, i) => a + i.effect, 0));
     const stats = {
       sapLines: S.length, venLines: V.length,
-      sapMatched: S.filter(e => e.m && e.kind !== 'opening').length, venMatched: V.filter(l => l.m && l.kind !== 'opening' && l.kind !== 'jump').length,
-      sapOpen: S.filter(e => !e.m).length, venOpen: V.filter(l => !l.m || l.kind === 'jump').length,
+      sapMatched: S.filter(e => e.m && e.kind !== 'opening').length, venMatched: V.filter(l => l.m && l.kind !== 'opening').length,
+      sapOpen: S.filter(e => !e.m).length, venOpen: V.filter(l => !l.m && !l.tdsOf).length,
       matches: matches.length, excluded
     };
     stats.dupS = S.filter(e => e.dupOf).length; stats.dupV = V.filter(l => l.dupOf).length;
     stats.after = S.filter(e => e.after).length;
     stats.reversals = matches.filter(m => m.how === 'reversal').length;
-    return { S, V, matches, items, custBal, ourBal, totalEffect, unexplained: r2(custBal + totalEffect - ourBal), stats, opt, venEnd, refDay };
+    return { S, V, matches, items, vendorBal, ourBal, ourBalVendorSense, totalEffect, unexplained: r2(vendorBal + totalEffect - ourBalVendorSense), stats, opt, venEnd, refDay };
   }
   function sumA(a) { return a.reduce((x, e) => x + e.amt, 0); }
   function sumV(a) { return a.reduce((x, l) => x + l.v, 0); }
 
-  // movement of each ledger by nature, for the two-block summary (receivable sense, all positive figures)
-  function movements(result) {
-    const o = { open: 0, inv: 0, pay: 0, cn: 0, dn: 0, tds: 0, other: 0 };
-    const c = { open: 0, inv: 0, pay: 0, dn: 0, cn: 0, tds: 0, other: 0 };
-    for (const e of result.S) {
-      const a = e.amt;
-      if (e.kind === 'opening') o.open += a;
-      else if (e.kind === 'invoice') o.inv += a;
-      else if (e.kind === 'payment' || e.kind === 'payrev') o.pay -= a;
-      else if (e.kind === 'cn') o.cn -= a;
-      else if (e.kind === 'dn') o.dn += a;
-      else if (e.kind === 'tds') o.tds -= a;
-      else o.other += a;
-    }
-    for (const l of result.V) {
-      const a = -l.v; // + raises what they owe us
-      if (l.kind === 'opening') c.open += a;
-      else if (l.kind === 'invoice') c.inv += a;
-      else if (l.kind === 'payment' || l.kind === 'refund') c.pay -= a;
-      else if (l.kind === 'dn') c.dn -= a;
-      else if (l.kind === 'cn') c.cn += a;
-      else if (l.kind === 'tds') c.tds -= a;
-      else c.other += a;
-    }
-    for (const x of [o, c]) for (const k in x) x[k] = r2(x[k]);
-    return { ours: o, cust: c };
-  }
-
   /* ---------- labels & remarks ---------- */
   const CATS = {
     OPEN: 'Opening balance difference',
-    S_INV: 'Invoice raised by us but not booked by Customer',
-    S_DN: 'Debit Note raised by us but not booked by Customer',
-    S_PAY: 'Receipt in our books not shown by Customer',
-    S_CN: 'Credit Note issued by us but not booked by Customer',
-    S_PAYREV: 'Receipt reversal / refund in our books not in Customer ledger',
-    S_JVDR: 'Debit entry (JV) in our books not in Customer ledger',
-    S_JVCR: 'Credit entry (JV) in our books not in Customer ledger',
-    S_INV_AFTER: 'Invoice raised by us after the date of Customer statement',
-    S_PAY_AFTER: 'Receipt in our books after the date of Customer statement',
-    S_CN_AFTER: 'Credit Note issued by us after the date of Customer statement',
-    S_OTHER_AFTER: 'Entry in our books after the date of Customer statement',
-    S_DUP: 'Possible duplicate booking in our books (same document and amount)',
-    V_DUP: 'Possible duplicate entry in Customer ledger (same reference and amount)',
-    V_INV: 'Invoice booked by Customer but not in our books',
-    V_CN: 'Credit Note given by Customer but not booked by us',
-    V_REFUND: 'Payment from us shown by Customer but not in our books',
-    V_PAY: 'Payment made by Customer but not received / booked by us',
-    V_DN: 'Debit Note / deduction by Customer not booked by us',
-    V_OURSALE: 'Sale by Customer to us not in this ledger (check vendor account)',
-    V_JUMP: 'Balance jump in Customer ledger without a printed entry (ask the Customer)',
-    TDS: 'TDS deducted by Customer but not booked by us',
-    TCS: 'TCS charged by us but not booked by Customer',
+    S_INV: 'Invoice booked by us but not recorded by Vendor',
+    S_PAY: 'Payment made by us but not recorded by Vendor',
+    S_DN: 'Debit Note raised by us but not credited by Vendor',
+    S_PAYREV: 'Payment reversal in our books not in Vendor ledger',
+    S_JVDR: 'Debit entry (JV) in our books not in Vendor ledger',
+    S_JVCR: 'Credit entry (JV) in our books not in Vendor ledger',
+    S_PAY_AFTER: 'Payment made by us after the date of Vendor statement',
+    S_INV_AFTER: 'Invoice booked by us after the date of Vendor statement',
+    S_DN_AFTER: 'Debit Note raised by us after the date of Vendor statement',
+    S_OTHER_AFTER: 'Entry in our books after the date of Vendor statement',
+    S_DUP: 'Possible duplicate booking in our books (same reference and amount)',
+    V_DUP: 'Possible duplicate entry in Vendor ledger (same reference and amount)',
+    V_INV: 'Invoice raised by Vendor but not booked by us',
+    V_DN: 'Debit Note raised by Vendor but not booked by us',
+    V_REFUND: 'Payment / refund by Vendor not recorded by us',
+    V_PAY: 'Payment recorded by Vendor but not in our books',
+    V_CN: 'Credit Note issued by Vendor but not recorded by us',
+    V_OURSALE: 'Purchase by Vendor from us not in this ledger (check customer account)',
+    TDS: 'TDS deducted by us but not credited by Vendor',
+    TCS: 'TCS charged by Vendor but not booked by us',
     GST: 'GST difference (amount with GST on one side, without on the other)',
     ROUND: 'Rounding differences',
     AMT: 'Difference in amount'
   };
   // categories summed into one line on the statement
   const AGG = new Set(['TDS', 'TCS', 'ROUND', 'OPEN']);
-  const HOW_TXT = { docno: 'doc no. ', 'ref-number': 'invoice no. ', po: 'PO ', utr: 'UTR / ref ' };
+  const HOW_TXT = { 'ref-number': 'invoice no. ', po: 'PO ', utr: 'UTR / ref ' };
   const howNote = m => (HOW_TXT[m.how] && m.token ? ' [' + HOW_TXT[m.how] + m.token + ']' : m.how === 'ref-number' ? ' [same invoice no.]' : '');
-  const SWORD = { invoice: 'Invoice', payment: 'Payment', cn: 'CN', dn: 'DN', tds: 'TDS', payrev: 'Refund', jvdr: 'JV', jvcr: 'JV' };
-  const VWORD = { invoice: 'Invoice', payment: 'Payment', cn: 'CN', dn: 'DN', tds: 'TDS', refund: 'Refund', ourSale: 'Sale' };
 
   function inr(n) {
     if (n == null || isNaN(n)) return '';
@@ -1318,45 +1459,49 @@
     return (neg ? '-' : '') + i + '.' + f;
   }
 
+  function nettedNote(m, isPay) {
+    const refs = m.netWith.map(o => o.s.map(e => (e.kind === 'payment' ? e.docNo : e.ref || e.docNo)).join('+') || (o.v[0] && o.v[0].vch) || '').filter(Boolean).join(', ');
+    return isPay
+      ? 'Vendor receipt ' + inr(sumV(m.v)) + ' vs our payment ' + inr(-sumA(m.s)) + ': includes TDS deducted by us on ' + refs + ' - nets off'
+      : 'TDS deducted by us ' + inr(m.res) + ' on invoice; Vendor shows it in its receipt (' + refs + ') - nets off';
+  }
   function sapRemark(e) {
-    const m = e.m, w = SWORD[e.kind] || 'Entry';
+    const m = e.m;
     if (!m) {
-      if (e.dupOf) return 'Possible duplicate - same document and amount as ' + (e.dupOf.docNo || '');
-      if (e.after) return CATS[{ payment: 'S_PAY_AFTER', invoice: 'S_INV_AFTER', cn: 'S_CN_AFTER' }[e.kind] || 'S_OTHER_AFTER'];
-      return w + ' Not Matched - ' + (CATS[SCAT[e.kind]] || 'not in Customer ledger');
+      if (e.dupOf) return 'Possible duplicate - same reference and amount as doc ' + (e.dupOf.docNo || '');
+      if (e.after) return CATS[{ payment: 'S_PAY_AFTER', invoice: 'S_INV_AFTER', dn: 'S_DN_AFTER' }[e.kind] || 'S_OTHER_AFTER'];
+      return CATS[SCAT[e.kind]] || 'Not in Vendor ledger';
     }
     if (m.type === 'opening') {
-      if (m.offset === e) return 'Settles opening balance - Customer shows opening net of this';
+      if (m.offset === e) return 'Settles opening balance - Vendor shows opening net of this';
+      if (e.kind !== 'opening') return 'Before vendor statement period - part of opening' + (Math.abs(m.res) > 0.005 ? ' (Opening Diff)' : ' (matching)');
       return Math.abs(m.res) > 0.005 ? 'Opening Diff' : m.offset ? 'Opening Diff - offset by ' + (m.offset.docNo || m.offset.vch || 'entry') : 'Opening matching';
     }
     if (m.how === 'internal') return 'Transfer between our accounts - nets off';
     if (m.how === 'reversal') { const o = m.s.find(x => x !== e); return 'Reversed - nets off with doc ' + (o ? o.docNo : ''); }
-    if (m.ourNote === e) return 'CN Matched - Customer reduced invoice ' + (m.s[0].docNo || '') + ' by this CN instead of a debit note';
-    const multi = (m.note ? ' (Customer amount less their note ' + (m.note.vch || '') + ' ' + inr(m.note.v) + ')'
-      : m.ourNote ? ' (Customer booked it net of our CN ' + (m.ourNote.docNo || '') + ' ' + inr(-m.ourNote.amt) + ')'
-      : m.s.length > 1 ? ' (part of ' + m.s.length + ' lines vs 1 customer entry)' : m.v.length > 1 ? ' (customer shows ' + m.v.length + ' entries)' : '') + howNote(m);
-    if (m.type === 'exact') return w + ' Matched' + multi;
-    if (m.type === 'round') return w + ' Matched - rounding diff ' + inr(m.res) + multi;
-    if (m.type === 'tds') return w + ' Matched With Diff - TDS deducted by Customer ' + inr(Math.abs(m.res)) + multi;
-    if (m.type === 'tcs') return w + ' Matched With Diff - TCS ' + inr(m.res) + ' not booked by Customer' + multi;
-    if (m.type === 'gst') return w + ' Matched With Diff - GST @' + Math.round(m.gst * 100) + '% - Customer ' + inr(-sumV(m.v)) + ' vs ours ' + inr(sumA(m.s)) + multi;
-    return w + ' Matched With Diff - Customer ' + inr(-sumV(m.v)) + ' vs ours ' + inr(sumA(m.s)) + multi;
+    const multi = (m.note ? ' (Vendor invoice less their note ' + (m.note.vch || '') + ' ' + inr(-m.note.v) + ')'
+      : m.s.length > 1 ? ' (part of ' + m.s.length + ' lines vs 1 vendor entry)' : m.v.length > 1 ? ' (vendor shows ' + m.v.length + ' entries)' : '') + howNote(m);
+    if (m.type === 'netted') return nettedNote(m, e.kind === 'payment');
+    if (m.type === 'exact') return 'OK & Matching' + multi;
+    if (m.type === 'round') return 'Matching - rounding diff ' + inr(m.res) + multi;
+    if (m.type === 'tds') return 'TDS deducted by us ' + inr(Math.abs(m.res)) + (m.how === 'tds-rate' ? ' (difference = standard TDS rate)' : '') +(m.tdsLink ? ' - credited by Vendor' : ' - not credited by Vendor') + multi;
+    if (m.type === 'tcs') return 'TCS ' + inr(m.res) + ' charged by Vendor - not booked by us' + multi;
+    if (m.type === 'gst') return 'GST difference @' + Math.round(m.gst * 100) + '% - Vendor ' + inr(sumV(m.v)) + ' vs ours ' + inr(-sumA(m.s)) + multi;
+    return 'Amount differs - Vendor ' + inr(sumV(m.v)) + ' vs ours ' + inr(-sumA(m.s)) + (m.wht ? ' + TDS ' + inr(m.wht) : '') + multi;
   }
   function venRemark(l) {
-    const m = l.m, w = VWORD[l.kind] || 'Entry';
+    if (l.tdsOf) return 'TDS credited by Vendor';
+    const m = l.m;
     if (!m) {
-      if (l.dupOf) return 'Possible duplicate - same reference and amount entered twice by Customer';
-      return w + ' Not Matched - ' + (CATS[VCAT[l.kind]] || 'not in our books');
+      if (l.dupOf) return 'Possible duplicate - same voucher no. and amount entered twice by Vendor';
+      return l.kind === 'tds' ? 'TDS credited by Vendor (set off in TDS line)' : CATS[VCAT[l.kind]] || 'Not in our books';
     }
-    if (m.how === 'jump') return 'Balance jump - the customer\'s running balance changes here without a printed entry';
-    if (m.note === l) return 'Note adjusted against ' + ((m.s[0] || {}).docNo || 'invoice') + ' in our books';
-    if (m.how === 'reversal') return 'Cancelled / reversed by Customer - nets off';
-    if (m.type === 'opening') return m.offset === l ? 'Offsets opening difference' : l.rolled ? 'Before the start of our ledger - taken into opening' : 'Opening';
-    if (m.type === 'tcs') return w + ' Matched With Diff - TCS ' + inr(m.res) + ' not booked by Customer' + howNote(m);
-    if (m.type === 'gst') return w + ' Matched With Diff - GST @' + Math.round(m.gst * 100) + '% - ours ' + inr(sumA(m.s)) + ' vs Customer ' + inr(-sumV(m.v)) + howNote(m);
-    if (m.type === 'tds') return w + ' Matched With Diff - net of TDS ' + inr(Math.abs(m.res)) + (m.ourNote ? ' and our CN ' + (m.ourNote.docNo || '') : '') + howNote(m);
-    if (m.type === 'amtdiff') return w + ' Matched With Diff - ours ' + inr(sumA(m.s)) + ' vs Customer ' + inr(-sumV(m.v)) + howNote(m);
-    return w + ' Matched' + (m.s.length > 1 ? ' (' + m.s.length + ' lines in our books)' : '') + howNote(m);
+    if (m.note === l) return 'Note adjusted against ' + (m.s[0].ref || 'invoice') + ' in our books';
+    if (m.type === 'netted') return nettedNote(m, l.kind === 'payment');
+    if (m.how === 'reversal') return 'Cancelled / reversed by Vendor - nets off';
+    if (m.type === 'tcs') return 'Includes TCS ' + inr(m.res) + ' not booked by us' + howNote(m);
+    if (m.type === 'gst') return 'GST difference @' + Math.round(m.gst * 100) + '% - ours ' + inr(-sumA(m.s)) + ' vs Vendor ' + inr(sumV(m.v)) + howNote(m);
+    return m.type === 'opening' ? (m.offset === l ? 'Offsets opening difference' : 'Opening') : m.type === 'amtdiff' ? 'Amount differs - ours ' + inr(-sumA(m.s)) + ' vs Vendor ' + inr(sumV(m.v)) + howNote(m) : 'Matched' + (m.type === 'tds' ? ' (net of TDS)' : '') + (m.s.length > 1 ? ' (' + m.s.length + ' lines in our books)' : '') + howNote(m);
   }
 
   // Statement lines: per-item for documents, aggregated for TDS / rounding / opening
@@ -1372,8 +1517,8 @@
       const e = agg[k];
       if (!e || Math.abs(e) < 0.005) continue;
       let label = CATS[k];
-      if (k === 'TDS' && e < 0) label = 'TDS booked by us in excess of TDS shown by Customer';
-      if (k === 'TCS' && e < 0) label = 'TCS booked by Customer but not in our books';
+      if (k === 'TDS' && e > 0) label = 'TDS credited by Vendor in excess of TDS deducted by us';
+      if (k === 'TCS' && e > 0) label = 'TCS booked by us but not charged by Vendor';
       (e > 0 ? add : less).push({ cat: k, label, ref: '', date: null, amount: Math.abs(e), effect: e });
     }
     const order = Object.keys(CATS);
@@ -1382,7 +1527,7 @@
     return { add, less };
   }
 
-  const api = { mergeSap, parseDate, parseAmount, fmtDay, dayNum, dayParts, inr, refKey, docKeys, parseSapRows, parseVendorPdf, parseVendorRows, parseVendorInvPay, invPayTotals, fillYears, tailNum, idTokens, reconcile, statement, movements, sapRemark, venRemark, CATS, classifyCustomer, finishVendor };
+  const api = { ocrItems, mergeSap, parseBooks, parseDate, parseAmount, fmtDay, dayNum, dayParts, inr, refKey, parseSapRows, parseVendorPdf, parseVendorRows, pdfTableRows, parseVendorInvPay, invPayTotals, tailNum, idTokens, reconcile, statement, sapRemark, venRemark, CATS, classifyVendor, finishVendor };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   root.RecoEngine = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);
